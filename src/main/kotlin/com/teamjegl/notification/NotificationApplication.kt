@@ -58,7 +58,7 @@ class NotificationApplication {
         @Value("\${notification.from}") from: String,
     ): EmailProvider {
         require(endpoint.scheme == "https" && endpoint.host != null && endpoint.userInfo == null)
-        require(apiKey.isNotBlank() && from.isNotBlank())
+        require(apiKey.isNotEmpty() && apiKey.all { it in '!'..'~' } && from.isNotBlank())
         val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
         return ResendEmailProvider(client, mapper, endpoint, apiKey, from)
     }
@@ -85,6 +85,7 @@ class NotificationApplication {
     }
 }
 
+@Suppress("SpreadOperator")
 fun main(args: Array<String>) {
     runApplication<NotificationApplication>(*args)
 }

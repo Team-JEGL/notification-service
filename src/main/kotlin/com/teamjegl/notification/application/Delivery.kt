@@ -9,7 +9,10 @@ class Email(
 )
 
 fun interface EmailProvider {
-    fun send(id: UUID, email: Email)
+    fun send(
+        id: UUID,
+        email: Email,
+    )
 }
 
 enum class Claim { ACQUIRED, SENT, UNAVAILABLE }
@@ -30,7 +33,10 @@ class DeliverEmail(
     private val inbox: DeliveryInbox,
     private val provider: EmailProvider,
 ) {
-    fun deliver(id: UUID, email: Email) {
+    fun deliver(
+        id: UUID,
+        email: Email,
+    ) {
         when (inbox.claim(id)) {
             Claim.SENT -> return
             Claim.UNAVAILABLE -> throw TerminalDelivery()

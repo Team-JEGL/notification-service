@@ -36,12 +36,10 @@ class EmailEventListener(
 
         val eventId = envelope.requiredText("id")
         val partitionKey = envelope.requiredText("partitionkey")
-        if (!UUID_V7.matches(eventId) || !UUID_V7.matches(partitionKey) || partitionKey != record.key()) {
-            throw TerminalDelivery()
-        }
-        if (envelope.requiredText("specversion") != "1.0" || !envelope.requiredText("subject").endsWith("/$partitionKey")) {
-            throw TerminalDelivery()
-        }
+        val subject = envelope.requiredText("subject")
+        val isCloudEvent = envelope.requiredText("specversion") == "1.0" && subject.endsWith("/$partitionKey")
+        val hasValidIds = UUID_V7.matches(eventId) && UUID_V7.matches(partitionKey) && partitionKey == record.key()
+        if (!isCloudEvent || !hasValidIds) throw TerminalDelivery()
         delivery.deliver(UUID.fromString(eventId), decoder.decode(eventId, envelope.path("data")))
     }
 
@@ -60,7 +58,10 @@ class EmailPayloadDecoder(
         require(key.size == 32) { "Email payload key must contain 32 bytes" }
     }
 
-    fun decode(eventId: String, data: JsonNode): Email =
+    fun decode(
+        eventId: String,
+        data: JsonNode,
+    ): Email =
         try {
             val nonce = Base64.getDecoder().decode(data.requiredText("nonce"))
             require(nonce.size == 12)

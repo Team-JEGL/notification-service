@@ -81,6 +81,19 @@ class DeliveryIntegrationTest {
         assertThat(JdbcDeliveryInbox(jdbc, 2).claim(id)).isEqualTo(Claim.UNAVAILABLE)
     }
 
+    @Test
+    fun `a retry cannot outlive the provider idempotency window`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a004")
+        val inbox = JdbcDeliveryInbox(jdbc, 3)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        inbox.retry(id)
+        jdbc
+            .sql("UPDATE delivery_inbox SET created_at = now() - interval '24 hours' WHERE event_id = :id")
+            .param("id", id)
+            .update()
+        assertThat(inbox.claim(id)).isEqualTo(Claim.UNAVAILABLE)
+    }
+
     private fun state(id: String): String? =
         jdbc
             .sql("SELECT state FROM delivery_inbox WHERE event_id = :id")
@@ -155,7 +168,10 @@ class DeliveryIntegrationTest {
         private val KEY = ByteArray(32) { it.toByte() }
         private val kafka = KafkaContainer(DockerImageName.parse("apache/kafka-native:4.0.0"))
         private val postgres = PostgreSQLContainer("postgres:17.6-alpine")
-        private val mailpit = GenericContainer<Nothing>(DockerImageName.parse("axllent/mailpit:v1.27.11")).apply { setExposedPorts(listOf(1025, 8025)) }
+        private val mailpit =
+            GenericContainer<Nothing>(DockerImageName.parse("axllent/mailpit:v1.27.11")).apply {
+                setExposedPorts(listOf(1025, 8025))
+            }
 
         @JvmStatic
         @DynamicPropertySource

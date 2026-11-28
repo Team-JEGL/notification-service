@@ -21,6 +21,7 @@ class JdbcDeliveryInbox(
                     UPDATE delivery_inbox
                     SET state = 'SENDING', attempts = attempts + 1, updated_at = now()
                     WHERE event_id = :id AND state = 'READY' AND attempts < :maxAttempts
+                      AND (attempts = 0 OR created_at > now() - interval '23 hours')
                     """.trimIndent(),
                 ).param("id", id)
                 .param("maxAttempts", maxAttempts)
@@ -40,7 +41,10 @@ class JdbcDeliveryInbox(
 
     override fun retry(id: UUID) = setState(id, "READY")
 
-    private fun setState(id: UUID, state: String) {
+    private fun setState(
+        id: UUID,
+        state: String,
+    ) {
         val updated =
             jdbc
                 .sql(
