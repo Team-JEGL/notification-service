@@ -25,7 +25,12 @@ class EmailEventListener(
             } catch (failure: TerminalDelivery) {
                 Result.failure(failure)
             }
-        delivery.deliver(id, email::getOrThrow)
+        try {
+            delivery.deliver(id, email::getOrThrow)
+        } catch (failure: TerminalDelivery) {
+            store.forgetPayload(id)
+            throw failure
+        }
     }
 
     private fun deliveryId(record: ConsumerRecord<String, String>): UUID {

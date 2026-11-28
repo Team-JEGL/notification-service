@@ -15,7 +15,6 @@ import org.springframework.kafka.listener.MessageListenerContainer
 import org.springframework.scheduling.TaskScheduler
 import org.springframework.util.backoff.ExponentialBackOff
 import tools.jackson.databind.json.JsonMapper
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 @Configuration(proxyBeanMethods = false)
@@ -38,12 +37,11 @@ class DeliveryRecovery {
     fun deliveryDeadLetter(
         mapper: JsonMapper,
         kafka: KafkaTemplate<String, String>,
-        store: EmailRequestStore,
         @Value("\${notification.dlt-topic}") dlt: String,
         @Value("\${notification.delivery-topic}") input: String,
     ): DeliveryDeadLetter {
         require(dlt.isNotBlank() && input.isNotBlank() && dlt != input)
-        return DeliveryDeadLetter(mapper, kafka, store, dlt)
+        return DeliveryDeadLetter(mapper, kafka, dlt)
     }
 }
 
@@ -70,7 +68,6 @@ internal fun retryDelay(
 class DeliveryDeadLetter(
     private val mapper: JsonMapper,
     private val kafka: KafkaTemplate<String, String>,
-    private val store: EmailRequestStore,
     private val topic: String,
 ) {
     fun publish(
@@ -79,7 +76,6 @@ class DeliveryDeadLetter(
     ) {
         val reason = failure.findCause<TerminalDelivery>()?.reason ?: Reason.INVALID_EVENT
         val eventId = (record.key() as? String)?.takeIf(uuidV7::matches)
-        if (eventId != null && reason != Reason.INVALID_EVENT) store.forgetPayload(UUID.fromString(eventId))
         val pointer =
             mapOf(
                 "topic" to record.topic(),

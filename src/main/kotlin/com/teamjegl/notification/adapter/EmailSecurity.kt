@@ -12,13 +12,14 @@ import org.springframework.security.authorization.AuthorizationDecision
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.http.SessionCreationPolicy
 import org.springframework.security.core.context.SecurityContextHolder
-import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator
 import org.springframework.security.oauth2.core.OAuth2Error
 import org.springframework.security.oauth2.core.OAuth2TokenValidator
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.security.oauth2.jwt.JwtDecoder
+import org.springframework.security.oauth2.jwt.JwtIssuerValidator
+import org.springframework.security.oauth2.jwt.JwtTypeValidator
 import org.springframework.security.oauth2.jwt.JwtValidators
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
@@ -49,7 +50,8 @@ class EmailSecurity {
                     OAuth2TokenValidatorResult.failure(OAuth2Error("invalid_token"))
                 }
             }
-        decoder.setJwtValidator(DelegatingOAuth2TokenValidator(JwtValidators.createDefaultWithIssuer(issuer), claims))
+        val types = JwtTypeValidator("JWT", "at+jwt", "application/at+jwt").apply { setAllowEmpty(true) }
+        decoder.setJwtValidator(JwtValidators.createDefaultWithValidators(JwtIssuerValidator(issuer), types, claims))
         return decoder
     }
 
@@ -59,8 +61,7 @@ class EmailSecurity {
             !issuedAt.isAfter(Instant.now().plusSeconds(60)) &&
             !jwt.id.isNullOrBlank() &&
             !jwt.headers["kid"]?.toString().isNullOrBlank() &&
-            "notification-service" in jwt.audience.orEmpty() &&
-            jwt.headers["typ"] in listOf(null, "JWT", "at+jwt")
+            "notification-service" in jwt.audience.orEmpty()
     }
 
     @Bean
