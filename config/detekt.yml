@@ -1,0 +1,9 @@
+complexity:
+  LongParameterList:
+    ignoreAnnotatedParameter: ['Value']
+exceptions:
+  SwallowedException:
+    active: false
+style:
+  MagicNumber:
+    active: false
