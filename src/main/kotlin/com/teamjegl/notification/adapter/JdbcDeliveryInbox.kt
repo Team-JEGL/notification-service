@@ -1,13 +1,19 @@
 package com.teamjegl.notification.adapter
 
 import com.teamjegl.notification.application.Claim
+import com.teamjegl.notification.application.DeferredDelivery
 import com.teamjegl.notification.application.DeliveryInbox
+import com.teamjegl.notification.application.Reason
+import com.teamjegl.notification.application.RetryableDelivery
+import com.teamjegl.notification.application.TerminalDelivery
 import org.springframework.jdbc.core.simple.JdbcClient
+import java.time.Duration
 import java.util.UUID
 
 class JdbcDeliveryInbox(
     private val jdbc: JdbcClient,
     private val maxAttempts: Int,
+    private val initialDelayMs: Long = 30_000,
 ) : DeliveryInbox {
     override fun claim(id: UUID): Claim {
         jdbc
@@ -19,42 +25,121 @@ class JdbcDeliveryInbox(
                 .sql(
                     """
                     UPDATE delivery_inbox
-                    SET state = 'SENDING', attempts = attempts + 1, updated_at = now()
+                    SET state = 'SENDING', attempts = attempts + 1, updated_at = now(), next_attempt_at = NULL
                     WHERE event_id = :id AND state = 'READY' AND attempts < :maxAttempts
                       AND (attempts = 0 OR created_at > now() - interval '23 hours')
+                      AND (next_attempt_at IS NULL OR next_attempt_at <= now())
                     """.trimIndent(),
                 ).param("id", id)
                 .param("maxAttempts", maxAttempts)
                 .update()
         if (acquired == 1) return Claim.ACQUIRED
 
-        val state =
-            jdbc
-                .sql("SELECT state FROM delivery_inbox WHERE event_id = :id")
-                .param("id", id)
-                .query(String::class.java)
-                .single()
-        return if (state == "SENT") Claim.SENT else Claim.UNAVAILABLE
+        expireRetry(id)
+        return jdbc
+            .sql(
+                """
+                SELECT state, failure_reason,
+                       COALESCE(ceil(extract(epoch FROM next_attempt_at - now()) * 1000), 0) AS delay_ms
+                FROM delivery_inbox WHERE event_id = :id
+                """.trimIndent(),
+            ).param("id", id)
+            .query { row, _ ->
+                when (row.getString("state")) {
+                    "SENT" -> Claim.SENT
+                    "FAILED" -> throw TerminalDelivery(Reason.valueOf(row.getString("failure_reason")))
+                    "READY" -> throw DeferredDelivery(Duration.ofMillis(row.getLong("delay_ms").coerceAtLeast(1)))
+                    else -> Claim.UNAVAILABLE
+                }
+            }.single()
     }
 
-    override fun sent(id: UUID) = setState(id, "SENT")
+    private fun expireRetry(id: UUID) {
+        jdbc
+            .sql(
+                """
+                UPDATE delivery_inbox
+                SET state = CASE WHEN failure_reason = 'ACCEPTANCE_UNKNOWN' THEN 'SENDING' ELSE 'FAILED' END,
+                    failure_reason = CASE WHEN failure_reason = 'ACCEPTANCE_UNKNOWN'
+                                          THEN failure_reason ELSE 'RETRY_EXHAUSTED' END,
+                    next_attempt_at = NULL, updated_at = now()
+                WHERE event_id = :id AND state = 'READY' AND attempts > 0
+                  AND (attempts >= :maxAttempts OR created_at <= now() - interval '23 hours')
+                """.trimIndent(),
+            ).param("id", id)
+            .param("maxAttempts", maxAttempts)
+            .update()
+    }
 
-    override fun retry(id: UUID) = setState(id, "READY")
-
-    private fun setState(
+    override fun sent(
         id: UUID,
-        state: String,
-    ) {
-        val updated =
+        providerId: String?,
+    ) = finish(id, "SENT", null, providerId)
+
+    override fun failed(
+        id: UUID,
+        reason: Reason,
+    ) = finish(id, "FAILED", reason, null)
+
+    override fun retry(
+        id: UUID,
+        failure: RetryableDelivery,
+    ): Duration {
+        val delay =
             jdbc
                 .sql(
                     """
-                    UPDATE delivery_inbox SET state = :state, updated_at = now()
-                    WHERE event_id = :id AND state = 'SENDING'
+                    WITH scheduled AS (
+                        SELECT event_id, greatest(
+                            least(900000, :initial * power(2, attempts - 1)),
+                            :providerDelay
+                        )::bigint AS delay_ms
+                        FROM delivery_inbox
+                        WHERE event_id = :id AND state = 'SENDING' AND attempts < :maxAttempts
+                    )
+                    UPDATE delivery_inbox AS inbox
+                    SET state = 'READY', failure_reason = :reason, updated_at = now(),
+                        next_attempt_at = now() + scheduled.delay_ms * interval '1 millisecond'
+                    FROM scheduled WHERE inbox.event_id = scheduled.event_id
+                      AND now() + scheduled.delay_ms * interval '1 millisecond' < created_at + interval '23 hours'
+                    RETURNING scheduled.delay_ms
                     """.trimIndent(),
                 ).param("id", id)
-                .param("state", state)
-                .update()
-        check(updated == 1)
+                .param("maxAttempts", maxAttempts)
+                .param("initial", initialDelayMs)
+                .param("providerDelay", failure.retryAfter.coerceAtMost(Duration.ofHours(23)).toMillis())
+                .param("reason", failure.reason.name)
+                .query(Long::class.javaObjectType)
+                .optional()
+        if (delay.isPresent) return Duration.ofMillis(delay.get())
+        if (failure.reason == Reason.ACCEPTANCE_UNKNOWN) throw TerminalDelivery(failure.reason)
+        failed(id, Reason.RETRY_EXHAUSTED)
+        throw TerminalDelivery(Reason.RETRY_EXHAUSTED)
+    }
+
+    private fun finish(
+        id: UUID,
+        state: String,
+        reason: Reason?,
+        providerId: String?,
+    ) {
+        jdbc
+            .sql(
+                """
+                WITH finished AS (
+                    UPDATE delivery_inbox
+                    SET state = :state, failure_reason = :reason, provider_id = :providerId,
+                        next_attempt_at = NULL, updated_at = now()
+                    WHERE event_id = :id AND state = 'SENDING'
+                    RETURNING event_id
+                )
+                UPDATE email_request SET encrypted_payload = NULL
+                WHERE delivery_id IN (SELECT event_id FROM finished)
+                """.trimIndent(),
+            ).param("id", id)
+            .param("state", state)
+            .param("reason", reason?.name)
+            .param("providerId", providerId)
+            .update()
     }
 }

@@ -2,15 +2,18 @@ package com.teamjegl.notification.adapter
 
 import com.sun.net.httpserver.HttpServer
 import com.teamjegl.notification.application.Email
+import com.teamjegl.notification.application.Reason
 import com.teamjegl.notification.application.RetryableDelivery
 import com.teamjegl.notification.application.TerminalDelivery
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.http.HttpClient
+import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -34,7 +37,14 @@ class ResendEmailProviderTest {
                         exchange.requestBody.readAllBytes().decodeToString(),
                     ),
                 )
-                exchange.sendResponseHeaders(status.get(), -1)
+                if (status.get() == 429) exchange.responseHeaders.set("Retry-After", "180")
+                if (status.get() == 200) {
+                    val response = """{"id":"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}""".toByteArray()
+                    exchange.sendResponseHeaders(200, response.size.toLong())
+                    exchange.responseBody.write(response)
+                } else {
+                    exchange.sendResponseHeaders(status.get(), -1)
+                }
             }
         }
         server.start()
@@ -43,13 +53,19 @@ class ResendEmailProviderTest {
             val endpoint = URI.create("http://127.0.0.1:${server.address.port}/emails")
             val client = HttpClient.newHttpClient()
             val provider = ResendEmailProvider(client, mapper, endpoint, "mock-key", "sender@example.test")
-            assertThatThrownBy { provider.send(id, email) }.isInstanceOf(RetryableDelivery::class.java)
+            val limited = assertThrows<RetryableDelivery> { provider.send(id, email) }
+            assertThat(limited.retryAfter).isEqualTo(Duration.ofMinutes(3))
             status.set(200)
-            provider.send(id, email)
+            assertThat(provider.send(id, email)).isEqualTo("49a3999c-0ce1-4ea6-ab68-afcd6dc2e794")
             status.set(500)
             assertThatThrownBy { provider.send(id, email) }.isInstanceOf(RetryableDelivery::class.java)
             status.set(422)
             assertThatThrownBy { provider.send(id, email) }.isInstanceOf(TerminalDelivery::class.java)
+            listOf(401, 403).forEach {
+                status.set(it)
+                val rejection = assertThrows<TerminalDelivery> { provider.send(id, email) }
+                assertThat(rejection.reason).isEqualTo(Reason.PROVIDER_CONFIGURATION)
+            }
             val first = checkNotNull(received.poll(1, TimeUnit.SECONDS))
             val second = received.poll(1, TimeUnit.SECONDS)
             assertThat(second).isEqualTo(first)

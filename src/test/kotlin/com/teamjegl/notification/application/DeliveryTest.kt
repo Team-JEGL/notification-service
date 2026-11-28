@@ -1,8 +1,9 @@
 package com.teamjegl.notification.application
 
 import org.assertj.core.api.Assertions.assertThat
-import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import java.time.Duration
 import java.util.UUID
 
 class DeliveryTest {
@@ -10,38 +11,59 @@ class DeliveryTest {
     private val email = Email("recipient@example.test", "Subject", "Body")
 
     @Test
-    fun `successful event is never sent twice`() {
+    fun `successful event is never sent twice and stores provider receipt`() {
         val inbox = MemoryInbox()
         val sent = mutableListOf<UUID>()
-        val provider = EmailProvider { eventId, _ -> sent.add(eventId) }
+        val provider =
+            EmailProvider { eventId, _ ->
+                sent.add(eventId)
+                "receipt"
+            }
 
-        DeliverEmail(inbox, provider).deliver(id, email)
-        DeliverEmail(inbox, provider).deliver(id, email)
+        DeliverEmail(inbox, provider).deliver(id) { email }
+        DeliverEmail(inbox, provider).deliver(id) { email }
 
         assertThat(sent).containsExactly(id)
+        assertThat(inbox.receipt).isEqualTo("receipt")
     }
 
     @Test
-    fun `rejected transient attempt can be retried`() {
+    fun `transient failure defers the next attempt`() {
         val inbox = MemoryInbox()
-        val delivery = DeliverEmail(inbox) { _, _ -> throw RetryableDelivery() }
+        val delay = Duration.ofMinutes(3)
+        val delivery = DeliverEmail(inbox) { _, _ -> throw RetryableDelivery(Reason.RATE_LIMITED, delay) }
 
-        assertThatThrownBy { delivery.deliver(id, email) }.isInstanceOf(RetryableDelivery::class.java)
+        assertThrows<DeferredDelivery> { delivery.deliver(id) { email } }
+        assertThat(inbox.failure?.retryAfter).isEqualTo(delay)
         assertThat(inbox.state).isEqualTo(Claim.ACQUIRED)
+    }
+
+    @Test
+    fun `a provider rejection is stored and does not resend`() {
+        val inbox = MemoryInbox()
+        val delivery = DeliverEmail(inbox) { _, _ -> throw TerminalDelivery(Reason.PROVIDER_CONFIGURATION) }
+
+        assertThat(assertThrows<TerminalDelivery> { delivery.deliver(id) { email } }.reason)
+            .isEqualTo(Reason.PROVIDER_CONFIGURATION)
+        assertThat(inbox.state).isEqualTo(Claim.FAILED)
+        assertThat(inbox.reason).isEqualTo(Reason.PROVIDER_CONFIGURATION)
     }
 
     @Test
     fun `uncertain attempt is never repeated`() {
         val inbox = MemoryInbox()
-        val delivery = DeliverEmail(inbox) { _, _ -> throw TerminalDelivery() }
+        val delivery = DeliverEmail(inbox) { _, _ -> throw TerminalDelivery(Reason.ACCEPTANCE_UNKNOWN) }
 
-        assertThatThrownBy { delivery.deliver(id, email) }.isInstanceOf(TerminalDelivery::class.java)
-        assertThatThrownBy { delivery.deliver(id, email) }.isInstanceOf(TerminalDelivery::class.java)
+        assertThrows<TerminalDelivery> { delivery.deliver(id) { email } }
+        assertThrows<TerminalDelivery> { delivery.deliver(id) { email } }
         assertThat(inbox.state).isEqualTo(Claim.UNAVAILABLE)
     }
 
     private class MemoryInbox : DeliveryInbox {
         var state = Claim.ACQUIRED
+        var receipt: String? = null
+        var failure: RetryableDelivery? = null
+        var reason: Reason? = null
 
         override fun claim(id: UUID): Claim {
             val current = state
@@ -49,12 +71,29 @@ class DeliveryTest {
             return current
         }
 
-        override fun sent(id: UUID) {
+        override fun sent(
+            id: UUID,
+            providerId: String?,
+        ) {
+            receipt = providerId
             state = Claim.SENT
         }
 
-        override fun retry(id: UUID) {
+        override fun retry(
+            id: UUID,
+            failure: RetryableDelivery,
+        ): Duration {
+            this.failure = failure
             state = Claim.ACQUIRED
+            return failure.retryAfter
+        }
+
+        override fun failed(
+            id: UUID,
+            reason: Reason,
+        ) {
+            this.reason = reason
+            state = Claim.FAILED
         }
     }
 }

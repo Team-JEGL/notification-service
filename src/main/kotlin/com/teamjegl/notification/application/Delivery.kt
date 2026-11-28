@@ -1,5 +1,7 @@
 package com.teamjegl.notification.application
 
+import org.slf4j.LoggerFactory
+import java.time.Duration
 import java.util.UUID
 
 class Email(
@@ -12,22 +14,54 @@ fun interface EmailProvider {
     fun send(
         id: UUID,
         email: Email,
-    )
+    ): String?
 }
 
-enum class Claim { ACQUIRED, SENT, UNAVAILABLE }
+enum class Claim { ACQUIRED, SENT, FAILED, UNAVAILABLE }
+
+enum class Reason {
+    INVALID_EVENT,
+    PAYLOAD_UNAVAILABLE,
+    EXPIRED,
+    RATE_LIMITED,
+    PROVIDER_TEMPORARY,
+    PROVIDER_CONFIGURATION,
+    PROVIDER_REJECTED,
+    RETRY_EXHAUSTED,
+    ACCEPTANCE_UNKNOWN,
+}
 
 interface DeliveryInbox {
     fun claim(id: UUID): Claim
 
-    fun sent(id: UUID)
+    fun sent(
+        id: UUID,
+        providerId: String?,
+    )
 
-    fun retry(id: UUID)
+    fun retry(
+        id: UUID,
+        failure: RetryableDelivery,
+    ): Duration
+
+    fun failed(
+        id: UUID,
+        reason: Reason,
+    )
 }
 
-class RetryableDelivery : RuntimeException("Provider temporarily rejected delivery")
+class RetryableDelivery(
+    val reason: Reason,
+    val retryAfter: Duration = Duration.ZERO,
+) : RuntimeException(reason.name)
 
-class TerminalDelivery : RuntimeException("Delivery rejected or acceptance cannot be confirmed")
+class DeferredDelivery(
+    val delay: Duration,
+) : RuntimeException("Retry scheduled")
+
+class TerminalDelivery(
+    val reason: Reason,
+) : RuntimeException(reason.name)
 
 class DeliverEmail(
     private val inbox: DeliveryInbox,
@@ -35,19 +69,31 @@ class DeliverEmail(
 ) {
     fun deliver(
         id: UUID,
-        email: Email,
+        email: () -> Email,
     ) {
         when (inbox.claim(id)) {
             Claim.SENT -> return
-            Claim.UNAVAILABLE -> throw TerminalDelivery()
+            Claim.FAILED -> throw TerminalDelivery(Reason.PROVIDER_REJECTED)
+            Claim.UNAVAILABLE -> throw TerminalDelivery(Reason.ACCEPTANCE_UNKNOWN)
             Claim.ACQUIRED -> Unit
         }
-        try {
-            provider.send(id, email)
-        } catch (failure: RetryableDelivery) {
-            inbox.retry(id)
-            throw failure
-        }
-        inbox.sent(id)
+        val receipt =
+            try {
+                provider.send(id, email())
+            } catch (failure: RetryableDelivery) {
+                throw DeferredDelivery(inbox.retry(id, failure))
+            } catch (failure: TerminalDelivery) {
+                if (failure.reason != Reason.ACCEPTANCE_UNKNOWN) inbox.failed(id, failure.reason)
+                if (failure.reason == Reason.PROVIDER_CONFIGURATION) {
+                    logger.atError().addKeyValue("eventId", id).log("Email provider configuration rejected")
+                }
+                throw failure
+            }
+        inbox.sent(id, receipt)
+        logger.atInfo().addKeyValue("eventId", id).log("Email provider accepted delivery")
+    }
+
+    private companion object {
+        val logger = LoggerFactory.getLogger(DeliverEmail::class.java)
     }
 }
