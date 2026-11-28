@@ -53,8 +53,9 @@ class EmailInput(
             val actionUrl = params.text("actionUrl")
             validate(uuidV7.matches(userId) && localePattern.matches(locale))
             validate(validAddress(recipient) && validUrl(actionUrl))
-            val template = EmailTemplate.entries.firstOrNull { it.name == body.text("template") }
-                ?: throw ApiFailure(ApiProblem.INVALID)
+            val templateName = body.text("template")
+            val template =
+                EmailTemplate.entries.firstOrNull { it.name == templateName } ?: throw ApiFailure(ApiProblem.INVALID)
             return EmailInput(userId, recipient, template, locale, actionUrl, parseExpiry(params.text("expiresAt")))
         }
 

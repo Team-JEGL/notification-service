@@ -4,6 +4,7 @@ spring:
   kafka:
     consumer:
       enable-auto-commit: false
+      max-poll-records: 10
       auto-offset-reset: earliest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
@@ -27,6 +28,11 @@ spring:
       mail.smtp.connectiontimeout: 5000
       mail.smtp.timeout: 5000
       mail.smtp.writetimeout: 5000
+
+logging:
+  structured:
+    format:
+      console: logstash
 
 notification:
   provider: ${NOTIFICATION_PROVIDER}

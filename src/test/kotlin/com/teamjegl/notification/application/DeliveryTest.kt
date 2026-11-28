@@ -91,9 +91,10 @@ class DeliveryTest {
         override fun failed(
             id: UUID,
             reason: Reason,
-        ) {
+        ): Reason {
             this.reason = reason
             state = Claim.FAILED
+            return reason
         }
     }
 }

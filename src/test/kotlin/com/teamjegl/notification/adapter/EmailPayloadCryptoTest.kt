@@ -19,7 +19,8 @@ class EmailPayloadCryptoTest {
                     """
                     {"userId":"01a22161-fe80-7000-8000-00000000a001","recipient":"user@example.test",
                      "template":"PASSWORD_RESET","locale":"en-US",
-                     "params":{"actionUrl":"https://auth.example.test/reset?token=example","expiresAt":"2099-01-01T00:00:00Z"}}
+                     "params":{"actionUrl":"https://auth.example.test/reset?token=example",
+                               "expiresAt":"2099-01-01T00:00:00Z"}}
                     """.trimIndent(),
                 ),
             )

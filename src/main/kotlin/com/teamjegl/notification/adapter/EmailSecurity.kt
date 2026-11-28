@@ -107,8 +107,10 @@ class EmailSecurity {
     private fun serviceClient(
         jwt: Jwt,
         clientId: String,
-    ): Boolean =
-        jwt.subject == clientId && jwt.claims["client_id"] == clientId && userClaims.none(jwt.claims::containsKey)
+    ): Boolean {
+        val isClient = jwt.subject == clientId && jwt.claims["client_id"] == clientId
+        return isClient && userClaims.none(jwt.claims::containsKey)
+    }
 
     private fun hasScope(jwt: Jwt): Boolean = (jwt.claims["scope"] as? String)?.split(' ')?.contains(SCOPE) == true
 

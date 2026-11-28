@@ -47,7 +47,7 @@ interface DeliveryInbox {
     fun failed(
         id: UUID,
         reason: Reason,
-    )
+    ): Reason
 }
 
 class RetryableDelivery(
@@ -71,27 +71,35 @@ class DeliverEmail(
         id: UUID,
         email: () -> Email,
     ) {
-        when (inbox.claim(id)) {
-            Claim.SENT -> return
-            Claim.FAILED -> throw TerminalDelivery(Reason.PROVIDER_REJECTED)
-            Claim.UNAVAILABLE -> throw TerminalDelivery(Reason.ACCEPTANCE_UNKNOWN)
-            Claim.ACQUIRED -> Unit
-        }
+        if (!acquire(id)) return
         val receipt =
             try {
                 provider.send(id, email())
             } catch (failure: RetryableDelivery) {
                 throw DeferredDelivery(inbox.retry(id, failure))
             } catch (failure: TerminalDelivery) {
-                if (failure.reason != Reason.ACCEPTANCE_UNKNOWN) inbox.failed(id, failure.reason)
+                val reason =
+                    if (failure.reason == Reason.ACCEPTANCE_UNKNOWN) {
+                        failure.reason
+                    } else {
+                        inbox.failed(id, failure.reason)
+                    }
                 if (failure.reason == Reason.PROVIDER_CONFIGURATION) {
                     logger.atError().addKeyValue("eventId", id).log("Email provider configuration rejected")
                 }
-                throw failure
+                throw TerminalDelivery(reason)
             }
         inbox.sent(id, receipt)
         logger.atInfo().addKeyValue("eventId", id).log("Email provider accepted delivery")
     }
+
+    private fun acquire(id: UUID): Boolean =
+        when (inbox.claim(id)) {
+            Claim.SENT -> false
+            Claim.FAILED -> throw TerminalDelivery(Reason.PROVIDER_REJECTED)
+            Claim.UNAVAILABLE -> throw TerminalDelivery(Reason.ACCEPTANCE_UNKNOWN)
+            Claim.ACQUIRED -> true
+        }
 
     private companion object {
         val logger = LoggerFactory.getLogger(DeliverEmail::class.java)

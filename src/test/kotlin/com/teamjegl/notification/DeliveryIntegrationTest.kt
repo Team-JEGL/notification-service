@@ -83,8 +83,12 @@ class DeliveryIntegrationTest {
         assertThat(requestField(id, "encrypted_payload IS NULL")).isTrue()
         assertThat(requestField(id, "published_at IS NOT NULL")).isTrue()
         assertThat(JdbcDeliveryInbox(jdbc, 3).claim(UUID.fromString(id))).isEqualTo(Claim.SENT)
-        producer.send(TOPIC, id, """{"deliveryId":"$id"}""").get(10, TimeUnit.SECONDS)
-        val malformed = producer.send(TOPIC, "invalid mail data").get(10, TimeUnit.SECONDS).recordMetadata
+        val duplicate = producer.send(TOPIC, id, """{"deliveryId":"$id"}""").get(10, TimeUnit.SECONDS).recordMetadata
+        val malformed =
+            producer
+                .send(TOPIC, duplicate.partition(), null, "invalid mail data")
+                .get(10, TimeUnit.SECONDS)
+                .recordMetadata
         val failure = mapper.readTree(readRecord(DLT) { it.key() == null }.value())
         assertThat(failure.path("reason").asString()).isEqualTo("INVALID_EVENT")
         assertThat(failure.path("topic").asString()).isEqualTo(TOPIC)
@@ -132,6 +136,21 @@ class DeliveryIntegrationTest {
         val failure = assertThrows<TerminalDelivery> { restarted.retry(id, RetryableDelivery(Reason.RATE_LIMITED)) }
         assertThat(failure.reason).isEqualTo(Reason.RETRY_EXHAUSTED)
         assertThat(state(id.toString())).isEqualTo("FAILED")
+    }
+
+    @Test
+    fun `prior uncertain acceptance survives a later known rejection`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a005")
+        val inbox = JdbcDeliveryInbox(jdbc, 3, 1)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        inbox.retry(id, RetryableDelivery(Reason.ACCEPTANCE_UNKNOWN))
+        await().atMost(Duration.ofSeconds(3)).untilAsserted {
+            assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        }
+        assertThat(inbox.failed(id, Reason.PROVIDER_REJECTED)).isEqualTo(Reason.ACCEPTANCE_UNKNOWN)
+        assertThat(state(id.toString())).isEqualTo("SENDING")
+        inbox.sent(id, "mock-provider-id")
+        assertThat(requestReceipt(id)).isEqualTo("mock-provider-id")
     }
 
     @Test
@@ -195,6 +214,13 @@ class DeliveryIntegrationTest {
             .optional()
             .orElse("pending")
 
+    private fun requestReceipt(id: UUID): String =
+        jdbc
+            .sql("SELECT provider_id FROM delivery_inbox WHERE event_id = :id")
+            .param("id", id)
+            .query(String::class.java)
+            .single()
+
     private fun requestField(
         id: String,
         field: String,
@@ -238,7 +264,12 @@ class DeliveryIntegrationTest {
         scope: String = "notification.email:send",
         client: String = "svc-auth-service",
     ): String {
-        val header = JWSHeader.Builder(JWSAlgorithm.RS256).keyID(signingKey.keyID).type(accessTokenType).build()
+        val header =
+            JWSHeader
+                .Builder(JWSAlgorithm.RS256)
+                .keyID(signingKey.keyID)
+                .type(accessTokenType)
+                .build()
         val claims =
             JWTClaimsSet
                 .Builder()

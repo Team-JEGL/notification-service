@@ -87,16 +87,13 @@ class EmailApiErrors {
     ): ResponseEntity<Map<String, Any>> = problem(failure.problem, request)
 
     @ExceptionHandler(HttpMessageNotReadableException::class)
-    fun malformed(request: HttpServletRequest): ResponseEntity<Map<String, Any>> =
-        problem(ApiProblem.INVALID, request)
+    fun malformed(request: HttpServletRequest) = problem(ApiProblem.INVALID, request)
 
     @ExceptionHandler(HttpMediaTypeNotSupportedException::class)
-    fun mediaType(request: HttpServletRequest): ResponseEntity<Map<String, Any>> =
-        problem(ApiProblem.MEDIA_TYPE, request)
+    fun mediaType(request: HttpServletRequest) = problem(ApiProblem.MEDIA_TYPE, request)
 
     @ExceptionHandler(DataAccessException::class, TransactionException::class)
-    fun unavailable(request: HttpServletRequest): ResponseEntity<Map<String, Any>> =
-        problem(ApiProblem.UNAVAILABLE, request)
+    fun unavailable(request: HttpServletRequest) = problem(ApiProblem.UNAVAILABLE, request)
 
     private fun problem(
         problem: ApiProblem,

@@ -6,6 +6,7 @@ import com.teamjegl.notification.application.TerminalDelivery
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Component
 import org.springframework.transaction.support.TransactionTemplate
+import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
@@ -39,13 +40,11 @@ class EmailRequestStore(
                             SELECT delivery_id, request_mac FROM email_request
                             WHERE client_id = :client AND idempotency_key = :key
                             """.trimIndent(),
-                        )
-                        .param("client", clientId)
+                        ).param("client", clientId)
                         .param("key", key)
                         .query { row, _ ->
                             row.getObject("delivery_id", UUID::class.java) to row.getBytes("request_mac")
-                        }
-                        .optional()
+                        }.optional()
                 prior.orElse(null)?.let { (id, previous) ->
                     if (!MessageDigest.isEqual(mac, previous)) throw ApiFailure(ApiProblem.KEY_MISMATCH)
                     return@execute id
@@ -142,17 +141,22 @@ class EmailPayloadCrypto(
         stored: ByteArray?,
     ): Email {
         stored ?: throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
-        val payload =
-            try {
-                val decryptor = cipher(Cipher.DECRYPT_MODE, id, stored.copyOfRange(0, NONCE_SIZE))
-                mapper.readTree(decryptor.doFinal(stored, NONCE_SIZE, stored.size - NONCE_SIZE))
-            } catch (_: GeneralSecurityException) {
-                throw PayloadCryptoFailure()
-            }
+        val payload = decrypt(id, stored)
         val input = EmailInput.parse(payload)
         if (!input.expiresAt.isAfter(Instant.now())) throw TerminalDelivery(Reason.EXPIRED)
         return input.render()
     }
+
+    private fun decrypt(
+        id: UUID,
+        stored: ByteArray,
+    ): JsonNode =
+        try {
+            val decryptor = cipher(Cipher.DECRYPT_MODE, id, stored.copyOfRange(0, NONCE_SIZE))
+            mapper.readTree(decryptor.doFinal(stored, NONCE_SIZE, stored.size - NONCE_SIZE))
+        } catch (_: GeneralSecurityException) {
+            throw PayloadCryptoFailure()
+        }
 
     private fun cipher(
         mode: Int,

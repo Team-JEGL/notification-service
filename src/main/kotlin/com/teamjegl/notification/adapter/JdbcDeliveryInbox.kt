@@ -74,12 +74,14 @@ class JdbcDeliveryInbox(
     override fun sent(
         id: UUID,
         providerId: String?,
-    ) = finish(id, "SENT", null, providerId)
+    ) {
+        finish(id, "SENT", null, providerId)
+    }
 
     override fun failed(
         id: UUID,
         reason: Reason,
-    ) = finish(id, "FAILED", reason, null)
+    ): Reason = if (finish(id, "FAILED", reason, null) == "FAILED") reason else Reason.ACCEPTANCE_UNKNOWN
 
     override fun retry(
         id: UUID,
@@ -98,7 +100,9 @@ class JdbcDeliveryInbox(
                         WHERE event_id = :id AND state = 'SENDING' AND attempts < :maxAttempts
                     )
                     UPDATE delivery_inbox AS inbox
-                    SET state = 'READY', failure_reason = :reason, updated_at = now(),
+                    SET state = 'READY', updated_at = now(),
+                        failure_reason = CASE WHEN inbox.failure_reason = 'ACCEPTANCE_UNKNOWN'
+                                              THEN inbox.failure_reason ELSE :reason END,
                         next_attempt_at = now() + scheduled.delay_ms * interval '1 millisecond'
                     FROM scheduled WHERE inbox.event_id = scheduled.event_id
                       AND now() + scheduled.delay_ms * interval '1 millisecond' < created_at + interval '23 hours'
@@ -113,8 +117,7 @@ class JdbcDeliveryInbox(
                 .optional()
         if (delay.isPresent) return Duration.ofMillis(delay.get())
         if (failure.reason == Reason.ACCEPTANCE_UNKNOWN) throw TerminalDelivery(failure.reason)
-        failed(id, Reason.RETRY_EXHAUSTED)
-        throw TerminalDelivery(Reason.RETRY_EXHAUSTED)
+        throw TerminalDelivery(failed(id, Reason.RETRY_EXHAUSTED))
     }
 
     private fun finish(
@@ -122,24 +125,30 @@ class JdbcDeliveryInbox(
         state: String,
         reason: Reason?,
         providerId: String?,
-    ) {
+    ): String =
         jdbc
             .sql(
                 """
                 WITH finished AS (
                     UPDATE delivery_inbox
-                    SET state = :state, failure_reason = :reason, provider_id = :providerId,
+                    SET state = CASE WHEN :state = 'FAILED' AND failure_reason = 'ACCEPTANCE_UNKNOWN'
+                                     THEN 'SENDING' ELSE :state END,
+                        failure_reason = CASE WHEN :state = 'FAILED' AND failure_reason = 'ACCEPTANCE_UNKNOWN'
+                                              THEN failure_reason ELSE :reason END,
+                        provider_id = :providerId,
                         next_attempt_at = NULL, updated_at = now()
                     WHERE event_id = :id AND state = 'SENDING'
-                    RETURNING event_id
+                    RETURNING event_id, state
+                ), erased AS (
+                    UPDATE email_request SET encrypted_payload = NULL
+                    WHERE delivery_id IN (SELECT event_id FROM finished WHERE state <> 'SENDING')
                 )
-                UPDATE email_request SET encrypted_payload = NULL
-                WHERE delivery_id IN (SELECT event_id FROM finished)
+                SELECT state FROM finished
                 """.trimIndent(),
             ).param("id", id)
             .param("state", state)
             .param("reason", reason?.name)
             .param("providerId", providerId)
-            .update()
-    }
+            .query(String::class.java)
+            .single()
 }

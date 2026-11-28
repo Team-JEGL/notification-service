@@ -62,7 +62,10 @@ internal class ProviderPauseHandler(
 internal fun retryDelay(
     failure: Throwable?,
     infrastructureDelay: Long,
-): Long = failure.findCause<DeferredDelivery>()?.delay?.toMillis()?.coerceAtLeast(1) ?: infrastructureDelay
+): Long {
+    val deferred = failure.findCause<DeferredDelivery>() ?: return infrastructureDelay
+    return deferred.delay.toMillis().coerceAtLeast(1)
+}
 
 class DeliveryDeadLetter(
     private val mapper: JsonMapper,
@@ -85,7 +88,9 @@ class DeliveryDeadLetter(
                 "eventId" to eventId,
                 "reason" to reason.name,
             )
-        kafka.send(topic, eventId, mapper.writeValueAsString(pointer)).get(10, TimeUnit.SECONDS)
+        val payload = mapper.writeValueAsString(pointer)
+        val sent = if (eventId == null) kafka.send(topic, payload) else kafka.send(topic, eventId, payload)
+        sent.get(10, TimeUnit.SECONDS)
     }
 }
 
