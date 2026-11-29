@@ -41,12 +41,12 @@ class DeliveryTest {
     @Test
     fun `a provider rejection is stored and does not resend`() {
         val inbox = MemoryInbox()
-        val delivery = DeliverEmail(inbox) { _, _ -> throw TerminalDelivery(Reason.PROVIDER_CONFIGURATION) }
+        val delivery = DeliverEmail(inbox) { _, _ -> throw TerminalDelivery(Reason.PROVIDER_REJECTED) }
 
         assertThat(assertThrows<TerminalDelivery> { delivery.deliver(id) { email } }.reason)
-            .isEqualTo(Reason.PROVIDER_CONFIGURATION)
+            .isEqualTo(Reason.PROVIDER_REJECTED)
         assertThat(inbox.state).isEqualTo(Claim.FAILED)
-        assertThat(inbox.reason).isEqualTo(Reason.PROVIDER_CONFIGURATION)
+        assertThat(inbox.reason).isEqualTo(Reason.PROVIDER_REJECTED)
     }
 
     @Test

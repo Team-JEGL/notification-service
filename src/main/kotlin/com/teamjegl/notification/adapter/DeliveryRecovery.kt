@@ -3,11 +3,14 @@ package com.teamjegl.notification.adapter
 import com.teamjegl.notification.application.DeferredDelivery
 import com.teamjegl.notification.application.Reason
 import com.teamjegl.notification.application.TerminalDelivery
+import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.consumer.ConsumerRecord
+import org.apache.kafka.common.TopicPartition
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.kafka.core.KafkaTemplate
+import org.springframework.kafka.listener.ConsumerRecordRecoverer
 import org.springframework.kafka.listener.ContainerPausingBackOffHandler
 import org.springframework.kafka.listener.DefaultErrorHandler
 import org.springframework.kafka.listener.ListenerContainerPauseService
@@ -28,7 +31,7 @@ class DeliveryRecovery {
         require(retryDelay in 1..900_000)
         val backOff = ExponentialBackOff(retryDelay, 2.0).apply { maxInterval = 900_000 }
         val pausing = ListenerContainerPauseService(null, scheduler)
-        val handler = DefaultErrorHandler(recoverer::publish, backOff, ProviderPauseHandler(pausing))
+        val handler = PartitionRetryHandler(recoverer::publish, backOff, pausing)
         handler.addNotRetryableExceptions(TerminalDelivery::class.java)
         return handler
     }
@@ -45,7 +48,28 @@ class DeliveryRecovery {
     }
 }
 
-internal class ProviderPauseHandler(
+// Spring's seek-based error handler passes the exception, rather than the record, to the backoff callback.
+private val failedPartition = ScopedValue.newInstance<TopicPartition>()
+
+private class PartitionRetryHandler(
+    recoverer: ConsumerRecordRecoverer,
+    backOff: ExponentialBackOff,
+    pausing: ListenerContainerPauseService,
+) : DefaultErrorHandler(recoverer, backOff, PartitionPauseHandler(pausing)) {
+    override fun handleRemaining(
+        thrownException: Exception,
+        records: List<ConsumerRecord<*, *>>,
+        consumer: Consumer<*, *>,
+        container: MessageListenerContainer,
+    ) {
+        val failed = records.first()
+        ScopedValue
+            .where(failedPartition, TopicPartition(failed.topic(), failed.partition()))
+            .run { super.handleRemaining(thrownException, records, consumer, container) }
+    }
+}
+
+private class PartitionPauseHandler(
     service: ListenerContainerPauseService,
 ) : ContainerPausingBackOffHandler(service) {
     override fun onNextBackOff(
@@ -53,7 +77,7 @@ internal class ProviderPauseHandler(
         exception: Exception?,
         nextBackOff: Long,
     ) {
-        super.onNextBackOff(container, exception, retryDelay(exception, nextBackOff))
+        super.onNextBackOff(checkNotNull(container), failedPartition.get(), retryDelay(exception, nextBackOff))
     }
 }
 

@@ -76,6 +76,9 @@ class DeliverEmail(
             try {
                 provider.send(id, email())
             } catch (failure: RetryableDelivery) {
+                if (failure.reason == Reason.PROVIDER_CONFIGURATION) {
+                    logger.atError().addKeyValue("eventId", id).log("Email provider configuration rejected")
+                }
                 throw DeferredDelivery(inbox.retry(id, failure))
             } catch (failure: TerminalDelivery) {
                 val reason =
@@ -84,9 +87,6 @@ class DeliverEmail(
                     } else {
                         inbox.failed(id, failure.reason)
                     }
-                if (failure.reason == Reason.PROVIDER_CONFIGURATION) {
-                    logger.atError().addKeyValue("eventId", id).log("Email provider configuration rejected")
-                }
                 throw TerminalDelivery(reason)
             }
         inbox.sent(id, receipt)

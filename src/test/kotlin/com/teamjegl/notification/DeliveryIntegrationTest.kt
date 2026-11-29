@@ -12,11 +12,14 @@ import com.sun.net.httpserver.HttpServer
 import com.teamjegl.notification.adapter.JdbcDeliveryInbox
 import com.teamjegl.notification.application.Claim
 import com.teamjegl.notification.application.DeferredDelivery
+import com.teamjegl.notification.application.DeliverEmail
+import com.teamjegl.notification.application.Email
 import com.teamjegl.notification.application.Reason
 import com.teamjegl.notification.application.RetryableDelivery
 import com.teamjegl.notification.application.TerminalDelivery
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.KafkaConsumer
+import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.serialization.StringDeserializer
 import org.assertj.core.api.Assertions.assertThat
 import org.awaitility.Awaitility.await
@@ -27,6 +30,7 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalServerPort
 import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry
 import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
@@ -59,6 +63,9 @@ class DeliveryIntegrationTest {
     @Autowired
     private lateinit var mapper: JsonMapper
 
+    @Autowired
+    private lateinit var listeners: KafkaListenerEndpointRegistry
+
     @LocalServerPort
     private var port = 0
 
@@ -89,7 +96,8 @@ class DeliveryIntegrationTest {
                 .send(TOPIC, duplicate.partition(), null, "invalid mail data")
                 .get(10, TimeUnit.SECONDS)
                 .recordMetadata
-        val failure = mapper.readTree(readRecord(DLT) { it.key() == null }.value())
+        val deadLetter = readRecord(DLT) { pointsTo(it, malformed.partition(), malformed.offset()) }
+        val failure = mapper.readTree(deadLetter.value())
         assertThat(failure.path("reason").asString()).isEqualTo("INVALID_EVENT")
         assertThat(failure.path("topic").asString()).isEqualTo(TOPIC)
         assertThat(failure.path("eventId").isNull).isTrue()
@@ -151,6 +159,96 @@ class DeliveryIntegrationTest {
         assertThat(state(id.toString())).isEqualTo("SENDING")
         inbox.sent(id, "mock-provider-id")
         assertThat(requestReceipt(id)).isEqualTo("mock-provider-id")
+    }
+
+    @Test
+    fun `authentication failures preserve the encrypted request and retry after credentials recover`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a006")
+        insertRequest(id)
+        val inbox = JdbcDeliveryInbox(jdbc, 1, 1)
+        var credentialsReady = false
+        val delivery =
+            DeliverEmail(inbox) { _, _ ->
+                if (!credentialsReady) throw RetryableDelivery(Reason.PROVIDER_CONFIGURATION)
+                "mock-provider-id"
+            }
+        val email = Email("recipient@example.test", "Test", "Test")
+        repeat(2) {
+            assertThrows<DeferredDelivery> { delivery.deliver(id) { email } }
+            assertThat(state(id.toString())).isEqualTo("READY")
+            assertThat(requestField(id.toString(), "encrypted_payload IS NOT NULL")).isTrue()
+            jdbc
+                .sql("UPDATE delivery_inbox SET next_attempt_at = now() WHERE event_id = :id")
+                .param("id", id)
+                .update()
+        }
+        credentialsReady = true
+        delivery.deliver(id) { email }
+        assertThat(state(id.toString())).isEqualTo("SENT")
+        assertThat(requestField(id.toString(), "encrypted_payload IS NULL")).isTrue()
+    }
+
+    @Test
+    fun `unreadable ciphertext is dead lettered and the same partition advances`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a007")
+        insertRequest(id)
+        val sent =
+            producer
+                .send(TOPIC, id.toString(), """{"deliveryId":"$id"}""")
+                .get(10, TimeUnit.SECONDS)
+                .recordMetadata
+        val subsequent = producer.send(TOPIC, sent.partition(), null, "{}").get(10, TimeUnit.SECONDS).recordMetadata
+        val pointer = mapper.readTree(readRecord(DLT) { it.key() == id.toString() }.value())
+        assertThat(pointer.path("reason").asString()).isEqualTo("PAYLOAD_UNAVAILABLE")
+        assertThat(pointer.propertyNames())
+            .containsExactlyInAnyOrder("topic", "partition", "offset", "eventId", "reason")
+        assertThat(state(id.toString())).isEqualTo("FAILED")
+        readRecord(DLT) { pointsTo(it, subsequent.partition(), subsequent.offset()) }
+    }
+
+    private fun pointsTo(
+        record: ConsumerRecord<String, String>,
+        partition: Int,
+        offset: Long,
+    ): Boolean {
+        val pointer = mapper.readTree(record.value())
+        return pointer.path("partition").asInt() == partition && pointer.path("offset").asLong() == offset
+    }
+
+    @Test
+    fun `a second partition advances during a retry delay`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a008")
+        val inbox = JdbcDeliveryInbox(jdbc, 3)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        inbox.retry(id, RetryableDelivery(Reason.RATE_LIMITED, Duration.ofMinutes(2)))
+        val container = listeners.listenerContainers.single()
+        val blocked = TopicPartition(TOPIC, 0)
+
+        try {
+            producer.send(TOPIC, 0, id.toString(), """{"deliveryId":"$id"}""").get(10, TimeUnit.SECONDS)
+            await().atMost(Duration.ofSeconds(15)).until { container.isPartitionPaused(blocked) }
+            val other = producer.send(TOPIC, 1, null, "{}").get(10, TimeUnit.SECONDS).recordMetadata
+            readRecord(DLT) { pointsTo(it, other.partition(), other.offset()) }
+            assertThat(container.isPartitionPaused(blocked)).isTrue()
+        } finally {
+            jdbc
+                .sql("UPDATE delivery_inbox SET next_attempt_at = now() WHERE event_id = :id")
+                .param("id", id)
+                .update()
+            container.resumePartition(blocked)
+        }
+    }
+
+    private fun insertRequest(id: UUID) {
+        jdbc
+            .sql(
+                """
+                INSERT INTO email_request (delivery_id, client_id, idempotency_key, request_mac, encrypted_payload, published_at)
+                VALUES (:id, 'test', :id, :bytes, :bytes, now())
+                """.trimIndent(),
+            ).param("id", id)
+            .param("bytes", byteArrayOf(1))
+            .update()
     }
 
     @Test
@@ -294,7 +392,8 @@ class DeliveryIntegrationTest {
         private val payloadKey = ByteArray(32) { it.toByte() }
         private val signingKey = RSAKeyGenerator(2048).keyID("test-issuer").generate()
         private val issuer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        private val kafka = KafkaContainer(DockerImageName.parse("apache/kafka-native:4.0.0"))
+        private val kafka =
+            KafkaContainer(DockerImageName.parse("apache/kafka-native:4.0.0")).withEnv("KAFKA_NUM_PARTITIONS", "3")
         private val postgres = PostgreSQLContainer("postgres:17.6-alpine")
         private val mailpit =
             GenericContainer<Nothing>(DockerImageName.parse("axllent/mailpit:v1.27.11")).apply {

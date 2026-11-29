@@ -6,6 +6,7 @@ import com.teamjegl.notification.application.TerminalDelivery
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Component
 import org.springframework.transaction.support.TransactionTemplate
+import tools.jackson.core.JacksonException
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
 import java.security.GeneralSecurityException
@@ -140,9 +141,8 @@ class EmailPayloadCrypto(
         id: UUID,
         stored: ByteArray?,
     ): Email {
-        stored ?: throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
-        val payload = decrypt(id, stored)
-        val input = EmailInput.parse(payload)
+        if (stored == null || stored.size < NONCE_SIZE + TAG_SIZE) throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
+        val input = parsePayload(decrypt(id, stored))
         if (!input.expiresAt.isAfter(Instant.now())) throw TerminalDelivery(Reason.EXPIRED)
         return input.render()
     }
@@ -155,7 +155,16 @@ class EmailPayloadCrypto(
             val decryptor = cipher(Cipher.DECRYPT_MODE, id, stored.copyOfRange(0, NONCE_SIZE))
             mapper.readTree(decryptor.doFinal(stored, NONCE_SIZE, stored.size - NONCE_SIZE))
         } catch (_: GeneralSecurityException) {
-            throw PayloadCryptoFailure()
+            throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
+        } catch (_: JacksonException) {
+            throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
+        }
+
+    private fun parsePayload(payload: JsonNode): EmailInput =
+        try {
+            EmailInput.parse(payload)
+        } catch (_: ApiFailure) {
+            throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
         }
 
     private fun cipher(
@@ -164,7 +173,7 @@ class EmailPayloadCrypto(
         nonce: ByteArray,
     ): Cipher =
         Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(mode, aes, GCMParameterSpec(128, nonce))
+            init(mode, aes, GCMParameterSpec(TAG_SIZE * Byte.SIZE_BITS, nonce))
             updateAAD(id.toString().toByteArray())
         }
 
@@ -172,7 +181,6 @@ class EmailPayloadCrypto(
 
     private companion object {
         const val NONCE_SIZE = 12
+        const val TAG_SIZE = 16
     }
 }
-
-class PayloadCryptoFailure : RuntimeException("Stored email payload cannot be decrypted")

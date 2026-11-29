@@ -48,7 +48,7 @@ class SmtpEmailProvider(
             }
             throw TerminalDelivery(Reason.ACCEPTANCE_UNKNOWN)
         } catch (_: MailAuthenticationException) {
-            throw TerminalDelivery(Reason.PROVIDER_CONFIGURATION)
+            throw RetryableDelivery(Reason.PROVIDER_CONFIGURATION)
         } catch (_: MailException) {
             throw TerminalDelivery(Reason.ACCEPTANCE_UNKNOWN)
         } catch (_: MessagingException) {
@@ -98,7 +98,7 @@ class ResendEmailProvider(
         val retryAfterHeader = response.headers().firstValue("Retry-After").orElse("")
         return when (response.statusCode()) {
             in 200..299 -> receipt(response.body())
-            401, 403 -> throw TerminalDelivery(Reason.PROVIDER_CONFIGURATION)
+            401, 403 -> throw RetryableDelivery(Reason.PROVIDER_CONFIGURATION)
             429 -> throw RetryableDelivery(Reason.RATE_LIMITED, retryAfter(retryAfterHeader))
             409, in 500..599 -> throw RetryableDelivery(Reason.ACCEPTANCE_UNKNOWN)
             else -> throw TerminalDelivery(Reason.PROVIDER_REJECTED)

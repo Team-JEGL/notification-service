@@ -63,7 +63,7 @@ class ResendEmailProviderTest {
             assertThatThrownBy { provider.send(id, email) }.isInstanceOf(TerminalDelivery::class.java)
             listOf(401, 403).forEach {
                 status.set(it)
-                val rejection = assertThrows<TerminalDelivery> { provider.send(id, email) }
+                val rejection = assertThrows<RetryableDelivery> { provider.send(id, email) }
                 assertThat(rejection.reason).isEqualTo(Reason.PROVIDER_CONFIGURATION)
             }
             val first = checkNotNull(received.poll(1, TimeUnit.SECONDS))

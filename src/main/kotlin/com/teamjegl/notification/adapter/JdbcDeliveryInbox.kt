@@ -27,7 +27,8 @@ class JdbcDeliveryInbox(
                     UPDATE delivery_inbox
                     SET state = 'SENDING', attempts = attempts + 1, updated_at = now(), next_attempt_at = NULL
                     WHERE event_id = :id AND state = 'READY' AND attempts < :maxAttempts
-                      AND (attempts = 0 OR created_at > now() - interval '23 hours')
+                      AND (attempts = 0 OR failure_reason = 'PROVIDER_CONFIGURATION'
+                           OR created_at > now() - interval '23 hours')
                       AND (next_attempt_at IS NULL OR next_attempt_at <= now())
                     """.trimIndent(),
                 ).param("id", id)
@@ -64,7 +65,10 @@ class JdbcDeliveryInbox(
                                           THEN failure_reason ELSE 'RETRY_EXHAUSTED' END,
                     next_attempt_at = NULL, updated_at = now()
                 WHERE event_id = :id AND state = 'READY' AND attempts > 0
-                  AND (attempts >= :maxAttempts OR created_at <= now() - interval '23 hours')
+                  AND (attempts >= :maxAttempts OR (
+                      failure_reason IS DISTINCT FROM 'PROVIDER_CONFIGURATION'
+                      AND created_at <= now() - interval '23 hours'
+                  ))
                 """.trimIndent(),
             ).param("id", id)
             .param("maxAttempts", maxAttempts)
@@ -92,25 +96,32 @@ class JdbcDeliveryInbox(
                 .sql(
                     """
                     WITH scheduled AS (
-                        SELECT event_id, greatest(
+                        SELECT event_id,
+                            (:configuration AND failure_reason IS DISTINCT FROM 'ACCEPTANCE_UNKNOWN') AS configuration_retry,
+                            greatest(
                             least(900000, :initial * power(2, attempts - 1)),
                             :providerDelay
                         )::bigint AS delay_ms
                         FROM delivery_inbox
-                        WHERE event_id = :id AND state = 'SENDING' AND attempts < :maxAttempts
+                        WHERE event_id = :id AND state = 'SENDING'
                     )
                     UPDATE delivery_inbox AS inbox
                     SET state = 'READY', updated_at = now(),
+                        attempts = CASE WHEN scheduled.configuration_retry THEN attempts - 1 ELSE attempts END,
                         failure_reason = CASE WHEN inbox.failure_reason = 'ACCEPTANCE_UNKNOWN'
                                               THEN inbox.failure_reason ELSE :reason END,
                         next_attempt_at = now() + scheduled.delay_ms * interval '1 millisecond'
                     FROM scheduled WHERE inbox.event_id = scheduled.event_id
-                      AND now() + scheduled.delay_ms * interval '1 millisecond' < created_at + interval '23 hours'
+                      AND (scheduled.configuration_retry OR (
+                          attempts < :maxAttempts
+                          AND now() + scheduled.delay_ms * interval '1 millisecond' < created_at + interval '23 hours'
+                      ))
                     RETURNING scheduled.delay_ms
                     """.trimIndent(),
                 ).param("id", id)
                 .param("maxAttempts", maxAttempts)
                 .param("initial", initialDelayMs)
+                .param("configuration", failure.reason == Reason.PROVIDER_CONFIGURATION)
                 .param("providerDelay", failure.retryAfter.coerceAtMost(Duration.ofHours(23)).toMillis())
                 .param("reason", failure.reason.name)
                 .query(Long::class.javaObjectType)
