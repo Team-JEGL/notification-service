@@ -9,11 +9,13 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import com.sun.net.httpserver.HttpServer
+import com.teamjegl.notification.adapter.EmailInput
+import com.teamjegl.notification.adapter.EmailPayloadCrypto
 import com.teamjegl.notification.adapter.JdbcDeliveryInbox
 import com.teamjegl.notification.application.Claim
 import com.teamjegl.notification.application.DeferredDelivery
-import com.teamjegl.notification.application.DeliverEmail
 import com.teamjegl.notification.application.Email
+import com.teamjegl.notification.application.EmailProvider
 import com.teamjegl.notification.application.Reason
 import com.teamjegl.notification.application.RetryableDelivery
 import com.teamjegl.notification.application.TerminalDelivery
@@ -26,6 +28,9 @@ import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.eq
+import org.mockito.Mockito.doAnswer
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalServerPort
@@ -34,6 +39,7 @@ import org.springframework.kafka.config.KafkaListenerEndpointRegistry
 import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.kafka.KafkaContainer
 import org.testcontainers.lifecycle.Startables
@@ -51,6 +57,7 @@ import java.util.Base64
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class DeliveryIntegrationTest {
@@ -65,6 +72,12 @@ class DeliveryIntegrationTest {
 
     @Autowired
     private lateinit var listeners: KafkaListenerEndpointRegistry
+
+    @MockitoSpyBean
+    private lateinit var crypto: EmailPayloadCrypto
+
+    @MockitoSpyBean
+    private lateinit var provider: EmailProvider
 
     @LocalServerPort
     private var port = 0
@@ -163,29 +176,92 @@ class DeliveryIntegrationTest {
 
     @Test
     fun `authentication failures preserve the encrypted request and retry after credentials recover`() {
-        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a006")
+        val id = recoveryRequest("01a22161-fe80-7000-8000-00000000a006")
+        val credentialsReady = AtomicBoolean()
+        doAnswer {
+            if (!credentialsReady.get()) throw RetryableDelivery(Reason.PROVIDER_CONFIGURATION)
+            "mock-provider-id"
+        }.`when`(provider).send(eq(id) ?: id, any(Email::class.java) ?: Email("", "", ""))
+        publishRecoveryRequest(id)
+        awaitRecovery(id)
+        credentialsReady.set(true)
+        retryNow(id)
+        awaitSent(id)
+    }
+
+    @Test
+    fun `wrong key preserves ciphertext and restored key delivers through the outbox`() {
+        val id = recoveryRequest("01a22161-fe80-7000-8000-00000000a009")
+        val keyRestored = AtomicBoolean()
+        val wrongKey = EmailPayloadCrypto(mapper, ByteArray(32) { 42 })
+        doAnswer { invocation ->
+            if (keyRestored.get()) invocation.callRealMethod() else wrongKey.email(id, invocation.getArgument(1))
+        }.`when`(crypto).email(eq(id) ?: id, any(ByteArray::class.java))
+        doAnswer { "mock-provider-id" }.`when`(provider).send(eq(id) ?: id, any(Email::class.java) ?: Email("", "", ""))
+        publishRecoveryRequest(id)
+        awaitRecovery(id)
+        val subsequent = producer.send(TOPIC, 0, null, "{}").get(10, TimeUnit.SECONDS).recordMetadata
+        readRecord(DLT) { pointsTo(it, subsequent.partition(), subsequent.offset()) }
+        keyRestored.set(true)
+        retryNow(id)
+        awaitSent(id)
+    }
+
+    @Test
+    fun `recovery stops at 23 hours from request creation or at link expiry`() {
+        assertRecoveryExpires(
+            Reason.PROVIDER_CONFIGURATION,
+            "created_at = now() - interval '23 hours'",
+            Reason.RETRY_EXHAUSTED,
+        )
+        assertRecoveryExpires(Reason.PAYLOAD_DECRYPTION, "created_at = now() - interval '23 hours'", Reason.EXPIRED)
+        assertRecoveryExpires(Reason.PAYLOAD_DECRYPTION, "expires_at = now() - interval '1 second'", Reason.EXPIRED)
+    }
+
+    private fun assertRecoveryExpires(
+        failure: Reason,
+        expire: String,
+        expected: Reason,
+    ) {
+        val id = UUID.randomUUID()
         insertRequest(id)
-        val inbox = JdbcDeliveryInbox(jdbc, 1, 1)
-        var credentialsReady = false
-        val delivery =
-            DeliverEmail(inbox) { _, _ ->
-                if (!credentialsReady) throw RetryableDelivery(Reason.PROVIDER_CONFIGURATION)
-                "mock-provider-id"
-            }
-        val email = Email("recipient@example.test", "Test", "Test")
-        repeat(2) {
-            assertThrows<DeferredDelivery> { delivery.deliver(id) { email } }
-            assertThat(state(id.toString())).isEqualTo("READY")
-            assertThat(requestField(id.toString(), "encrypted_payload IS NOT NULL")).isTrue()
-            jdbc
-                .sql("UPDATE delivery_inbox SET next_attempt_at = now() WHERE event_id = :id")
-                .param("id", id)
-                .update()
-        }
-        credentialsReady = true
-        delivery.deliver(id) { email }
-        assertThat(state(id.toString())).isEqualTo("SENT")
+        val inbox = JdbcDeliveryInbox(jdbc, 1)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        jdbc.sql("UPDATE email_request SET $expire WHERE delivery_id = :id").param("id", id).update()
+        val terminal = assertThrows<TerminalDelivery> { inbox.retry(id, RetryableDelivery(failure)) }
+        assertThat(terminal.reason).isEqualTo(expected)
+        assertThat(state(id.toString())).isEqualTo("FAILED")
         assertThat(requestField(id.toString(), "encrypted_payload IS NULL")).isTrue()
+    }
+
+    private fun recoveryRequest(key: String): UUID {
+        val id = UUID.fromString(key)
+        val input = EmailInput.parse(mapper.readTree(requestBody("recovery@example.test")))
+        insertRequest(id, crypto.encrypt(id, input))
+        return id
+    }
+
+    private fun publishRecoveryRequest(id: UUID) {
+        producer.send(TOPIC, 0, id.toString(), """{"deliveryId":"$id"}""").get(10, TimeUnit.SECONDS)
+    }
+
+    private fun awaitRecovery(id: UUID) {
+        await().atMost(Duration.ofSeconds(20)).untilAsserted {
+            assertThat(state(id.toString())).isEqualTo("READY")
+            assertThat(requestField(id.toString(), "encrypted_payload IS NOT NULL AND published_at IS NULL")).isTrue()
+        }
+    }
+
+    private fun retryNow(id: UUID) {
+        jdbc.sql("UPDATE delivery_inbox SET next_attempt_at = now() WHERE event_id = :id").param("id", id).update()
+    }
+
+    private fun awaitSent(id: UUID) {
+        await().atMost(Duration.ofSeconds(20)).untilAsserted {
+            assertThat(state(id.toString())).isEqualTo("SENT")
+            assertThat(requestReceipt(id)).isEqualTo("mock-provider-id")
+            assertThat(requestField(id.toString(), "encrypted_payload IS NULL")).isTrue()
+        }
     }
 
     @Test
@@ -239,15 +315,19 @@ class DeliveryIntegrationTest {
         }
     }
 
-    private fun insertRequest(id: UUID) {
+    private fun insertRequest(
+        id: UUID,
+        encrypted: ByteArray = byteArrayOf(1),
+    ) {
         jdbc
             .sql(
                 """
                 INSERT INTO email_request (delivery_id, client_id, idempotency_key, request_mac, encrypted_payload, published_at)
-                VALUES (:id, 'test', :id, :bytes, :bytes, now())
+                VALUES (:id, 'test', :id, :bytes, :encrypted, now())
                 """.trimIndent(),
             ).param("id", id)
             .param("bytes", byteArrayOf(1))
+            .param("encrypted", encrypted)
             .update()
     }
 

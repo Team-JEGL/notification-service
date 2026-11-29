@@ -13,9 +13,9 @@ import tools.jackson.databind.json.JsonMapper
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
-import java.time.Instant
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -74,6 +74,7 @@ class EmailRequestStore(
         mac: ByteArray,
     ): UUID {
         val id = newDeliveryId()
+        val expiry = input.expiresAt.coerceIn(Instant.EPOCH, MAX_STORED_EXPIRY)
         jdbc
             .sql(
                 """
@@ -86,7 +87,7 @@ class EmailRequestStore(
             .param("key", key)
             .param("mac", mac)
             .param("payload", crypto.encrypt(id, input))
-            .param("expiresAt", OffsetDateTime.ofInstant(input.expiresAt, ZoneOffset.UTC))
+            .param("expiresAt", OffsetDateTime.ofInstant(expiry, ZoneOffset.UTC))
             .update()
         return id
     }
@@ -108,6 +109,7 @@ class EmailRequestStore(
 }
 
 internal val uuidV7 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+private val MAX_STORED_EXPIRY = Instant.parse("9999-12-31T23:59:59Z")
 
 private fun newDeliveryId(): UUID {
     val random = UUID.randomUUID()

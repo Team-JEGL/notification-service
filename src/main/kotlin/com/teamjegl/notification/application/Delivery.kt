@@ -79,11 +79,17 @@ class DeliverEmail(
                 provider.send(id, email())
             } catch (failure: RetryableDelivery) {
                 when (failure.reason) {
-                    Reason.PROVIDER_CONFIGURATION ->
+                    Reason.PROVIDER_CONFIGURATION -> {
                         logger.atError().addKeyValue("eventId", id).log("Email provider configuration rejected")
-                    Reason.PAYLOAD_DECRYPTION ->
+                    }
+
+                    Reason.PAYLOAD_DECRYPTION -> {
                         logger.atError().addKeyValue("eventId", id).log("Stored email payload decryption failed")
-                    else -> Unit
+                    }
+
+                    else -> {
+                        Unit
+                    }
                 }
                 throw DeferredDelivery(inbox.retry(id, failure))
             } catch (failure: TerminalDelivery) {
