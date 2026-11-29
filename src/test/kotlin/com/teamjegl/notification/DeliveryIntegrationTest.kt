@@ -218,6 +218,30 @@ class DeliveryIntegrationTest {
         assertRecoveryExpires(Reason.PAYLOAD_DECRYPTION, "expires_at = now() - interval '1 second'", Reason.EXPIRED)
     }
 
+    @Test
+    fun `authentication recovery honors the deadline after uncertain acceptance`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a010")
+        insertRequest(id)
+        val inbox = JdbcDeliveryInbox(jdbc, 3)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        inbox.retry(id, RetryableDelivery(Reason.ACCEPTANCE_UNKNOWN))
+        retryNow(id)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        val deferred =
+            assertThrows<DeferredDelivery> { inbox.retry(id, RetryableDelivery(Reason.PROVIDER_CONFIGURATION)) }
+        assertThat(deferred.viaOutbox).isTrue()
+        jdbc
+            .sql(
+                """
+                UPDATE email_request SET created_at = now() - interval '23 hours', published_at = now()
+                WHERE delivery_id = :id
+                """.trimIndent(),
+            ).param("id", id)
+            .update()
+        assertThat(inbox.claim(id)).isEqualTo(Claim.UNAVAILABLE)
+        assertThat(state(id.toString())).isEqualTo("SENDING")
+    }
+
     private fun assertRecoveryExpires(
         failure: Reason,
         expire: String,

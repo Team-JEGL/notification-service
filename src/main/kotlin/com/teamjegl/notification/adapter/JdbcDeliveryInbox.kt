@@ -173,12 +173,17 @@ class JdbcDeliveryInbox(
                     """
                     WITH scheduled AS (
                         UPDATE delivery_inbox AS inbox
-                        SET state = 'READY', updated_at = now(), attempts = attempts - 1,
+                        SET state = 'READY', updated_at = now(),
+                            attempts = CASE WHEN :decrypt OR failure_reason IS DISTINCT FROM 'ACCEPTANCE_UNKNOWN'
+                                            THEN attempts - 1 ELSE attempts END,
                             recovery_reason = :reason,
-                            next_attempt_at = least($RECOVERY_DEADLINE, now() + :delay * interval '1 millisecond')
+                            next_attempt_at = least(
+                                $RECOVERY_DEADLINE,
+                                now() + least(900000, :delay * power(2, attempts - 1)) * interval '1 millisecond'
+                            )
                         FROM email_request
                         WHERE event_id = :id AND delivery_id = event_id AND state = 'SENDING'
-                          AND (:decrypt OR failure_reason IS DISTINCT FROM 'ACCEPTANCE_UNKNOWN')
+                          AND (:decrypt OR failure_reason IS DISTINCT FROM 'ACCEPTANCE_UNKNOWN' OR attempts < :maxAttempts)
                           AND $RECOVERY_DEADLINE > now()
                         RETURNING event_id, next_attempt_at
                     )
@@ -189,6 +194,7 @@ class JdbcDeliveryInbox(
                 ).param("id", id)
                 .param("reason", reason.name)
                 .param("decrypt", reason == Reason.PAYLOAD_DECRYPTION)
+                .param("maxAttempts", maxAttempts)
                 .param("delay", initialDelayMs)
                 .query(Long::class.javaObjectType)
                 .optional()
