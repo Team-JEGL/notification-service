@@ -177,9 +177,11 @@ class JdbcDeliveryInbox(
                             attempts = CASE WHEN :decrypt OR failure_reason IS DISTINCT FROM 'ACCEPTANCE_UNKNOWN'
                                             THEN attempts - 1 ELSE attempts END,
                             recovery_reason = :reason,
+                            recovery_attempts = recovery_attempts + 1,
                             next_attempt_at = least(
                                 $RECOVERY_DEADLINE,
-                                now() + least(900000, :delay * power(2, attempts - 1)) * interval '1 millisecond'
+                                now() + least(900000, :delay * power(2, least(recovery_attempts, 20)))
+                                    * interval '1 millisecond'
                             )
                         FROM email_request
                         WHERE event_id = :id AND delivery_id = event_id AND state = 'SENDING'

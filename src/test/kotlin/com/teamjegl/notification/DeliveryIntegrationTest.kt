@@ -10,6 +10,7 @@ import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import com.sun.net.httpserver.HttpServer
 import com.teamjegl.notification.adapter.EmailInput
+import com.teamjegl.notification.adapter.EmailOutbox
 import com.teamjegl.notification.adapter.EmailPayloadCrypto
 import com.teamjegl.notification.adapter.JdbcDeliveryInbox
 import com.teamjegl.notification.application.Claim
@@ -72,6 +73,9 @@ class DeliveryIntegrationTest {
 
     @Autowired
     private lateinit var listeners: KafkaListenerEndpointRegistry
+
+    @Autowired
+    private lateinit var outbox: EmailOutbox
 
     @MockitoSpyBean
     private lateinit var crypto: EmailPayloadCrypto
@@ -205,6 +209,27 @@ class DeliveryIntegrationTest {
         keyRestored.set(true)
         retryNow(id)
         awaitSent(id)
+    }
+
+    @Test
+    fun `outbox awaits the recovery deadline and recovery backoff doubles up to fifteen minutes`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a011")
+        insertRequest(id)
+        val inbox = JdbcDeliveryInbox(jdbc, 1, 120_000)
+        val failure = RetryableDelivery(Reason.PROVIDER_CONFIGURATION)
+        for (seconds in listOf(120L, 240L, 480L, 900L, 900L)) {
+            assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+            val scheduled = assertThrows<DeferredDelivery> { inbox.retry(id, failure) }
+            assertThat(scheduled.delay).isEqualTo(Duration.ofSeconds(seconds))
+            outbox.publish()
+            assertThat(requestField(id.toString(), "published_at IS NULL")).isTrue()
+            makeRecoveryDueWithoutPublishing(id)
+        }
+    }
+
+    private fun makeRecoveryDueWithoutPublishing(id: UUID) {
+        jdbc.sql("UPDATE email_request SET published_at = now() WHERE delivery_id = :id").param("id", id).update()
+        retryNow(id)
     }
 
     @Test
