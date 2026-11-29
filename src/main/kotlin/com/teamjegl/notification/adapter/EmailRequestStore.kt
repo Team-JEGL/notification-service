@@ -111,7 +111,7 @@ class EmailRequestStore(
 internal val uuidV7 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 private val MAX_STORED_EXPIRY = Instant.parse("9999-12-31T23:59:59Z")
 
-private fun newDeliveryId(): UUID {
+internal fun newDeliveryId(): UUID {
     val random = UUID.randomUUID()
     val timeAndVersion = (Instant.now().toEpochMilli() shl 16) or 0x7000L
     return UUID(timeAndVersion or (random.mostSignificantBits and 0xfffL), random.leastSignificantBits)
