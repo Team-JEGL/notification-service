@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.bind.annotation.RestControllerAdvice
 import tools.jackson.databind.JsonNode
+import java.security.GeneralSecurityException
 import java.util.UUID
 
 @RestController
@@ -92,7 +93,7 @@ class EmailApiErrors {
     @ExceptionHandler(HttpMediaTypeNotSupportedException::class)
     fun mediaType(request: HttpServletRequest) = problem(ApiProblem.MEDIA_TYPE, request)
 
-    @ExceptionHandler(DataAccessException::class, TransactionException::class)
+    @ExceptionHandler(DataAccessException::class, TransactionException::class, GeneralSecurityException::class)
     fun unavailable(request: HttpServletRequest) = problem(ApiProblem.UNAVAILABLE, request)
 
     private fun problem(

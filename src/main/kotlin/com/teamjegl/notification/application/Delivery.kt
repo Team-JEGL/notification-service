@@ -22,6 +22,7 @@ enum class Claim { ACQUIRED, SENT, FAILED, UNAVAILABLE }
 enum class Reason {
     INVALID_EVENT,
     PAYLOAD_UNAVAILABLE,
+    PAYLOAD_DECRYPTION,
     EXPIRED,
     RATE_LIMITED,
     PROVIDER_TEMPORARY,
@@ -57,6 +58,7 @@ class RetryableDelivery(
 
 class DeferredDelivery(
     val delay: Duration,
+    val viaOutbox: Boolean = false,
 ) : RuntimeException("Retry scheduled")
 
 class TerminalDelivery(
@@ -76,6 +78,19 @@ class DeliverEmail(
             try {
                 provider.send(id, email())
             } catch (failure: RetryableDelivery) {
+                when (failure.reason) {
+                    Reason.PROVIDER_CONFIGURATION -> {
+                        logger.atError().addKeyValue("eventId", id).log("Email provider configuration rejected")
+                    }
+
+                    Reason.PAYLOAD_DECRYPTION -> {
+                        logger.atError().addKeyValue("eventId", id).log("Stored email payload decryption failed")
+                    }
+
+                    else -> {
+                        Unit
+                    }
+                }
                 throw DeferredDelivery(inbox.retry(id, failure))
             } catch (failure: TerminalDelivery) {
                 val reason =
@@ -84,9 +99,6 @@ class DeliverEmail(
                     } else {
                         inbox.failed(id, failure.reason)
                     }
-                if (failure.reason == Reason.PROVIDER_CONFIGURATION) {
-                    logger.atError().addKeyValue("eventId", id).log("Email provider configuration rejected")
-                }
                 throw TerminalDelivery(reason)
             }
         inbox.sent(id, receipt)

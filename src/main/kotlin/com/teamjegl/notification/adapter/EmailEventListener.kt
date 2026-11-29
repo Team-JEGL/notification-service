@@ -1,7 +1,9 @@
 package com.teamjegl.notification.adapter
 
+import com.teamjegl.notification.application.DeferredDelivery
 import com.teamjegl.notification.application.DeliverEmail
 import com.teamjegl.notification.application.Reason
+import com.teamjegl.notification.application.RetryableDelivery
 import com.teamjegl.notification.application.TerminalDelivery
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.springframework.kafka.annotation.KafkaListener
@@ -24,9 +26,13 @@ class EmailEventListener(
                 Result.success(crypto.email(id, stored))
             } catch (failure: TerminalDelivery) {
                 Result.failure(failure)
+            } catch (failure: RetryableDelivery) {
+                Result.failure(failure)
             }
         try {
             delivery.deliver(id, email::getOrThrow)
+        } catch (failure: DeferredDelivery) {
+            if (!failure.viaOutbox) throw failure
         } catch (failure: TerminalDelivery) {
             store.forgetPayload(id)
             throw failure

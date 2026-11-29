@@ -2,16 +2,20 @@ package com.teamjegl.notification.adapter
 
 import com.teamjegl.notification.application.Email
 import com.teamjegl.notification.application.Reason
+import com.teamjegl.notification.application.RetryableDelivery
 import com.teamjegl.notification.application.TerminalDelivery
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Component
 import org.springframework.transaction.support.TransactionTemplate
+import tools.jackson.core.JacksonException
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -70,17 +74,20 @@ class EmailRequestStore(
         mac: ByteArray,
     ): UUID {
         val id = newDeliveryId()
+        val expiry = input.expiresAt.coerceIn(Instant.EPOCH, MAX_STORED_EXPIRY)
         jdbc
             .sql(
                 """
-                INSERT INTO email_request (delivery_id, client_id, idempotency_key, request_mac, encrypted_payload)
-                VALUES (:id, :client, :key, :mac, :payload)
+                INSERT INTO email_request (
+                    delivery_id, client_id, idempotency_key, request_mac, encrypted_payload, expires_at
+                ) VALUES (:id, :client, :key, :mac, :payload, :expiresAt)
                 """.trimIndent(),
             ).param("id", id)
             .param("client", clientId)
             .param("key", key)
             .param("mac", mac)
             .param("payload", crypto.encrypt(id, input))
+            .param("expiresAt", OffsetDateTime.ofInstant(expiry, ZoneOffset.UTC))
             .update()
         return id
     }
@@ -102,6 +109,7 @@ class EmailRequestStore(
 }
 
 internal val uuidV7 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+private val MAX_STORED_EXPIRY = Instant.parse("9999-12-31T23:59:59Z")
 
 private fun newDeliveryId(): UUID {
     val random = UUID.randomUUID()
@@ -140,9 +148,8 @@ class EmailPayloadCrypto(
         id: UUID,
         stored: ByteArray?,
     ): Email {
-        stored ?: throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
-        val payload = decrypt(id, stored)
-        val input = EmailInput.parse(payload)
+        if (stored == null || stored.size < NONCE_SIZE + TAG_SIZE) throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
+        val input = parsePayload(decrypt(id, stored))
         if (!input.expiresAt.isAfter(Instant.now())) throw TerminalDelivery(Reason.EXPIRED)
         return input.render()
     }
@@ -155,7 +162,16 @@ class EmailPayloadCrypto(
             val decryptor = cipher(Cipher.DECRYPT_MODE, id, stored.copyOfRange(0, NONCE_SIZE))
             mapper.readTree(decryptor.doFinal(stored, NONCE_SIZE, stored.size - NONCE_SIZE))
         } catch (_: GeneralSecurityException) {
-            throw PayloadCryptoFailure()
+            throw RetryableDelivery(Reason.PAYLOAD_DECRYPTION)
+        } catch (_: JacksonException) {
+            throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
+        }
+
+    private fun parsePayload(payload: JsonNode): EmailInput =
+        try {
+            EmailInput.parse(payload)
+        } catch (_: ApiFailure) {
+            throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
         }
 
     private fun cipher(
@@ -164,7 +180,7 @@ class EmailPayloadCrypto(
         nonce: ByteArray,
     ): Cipher =
         Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(mode, aes, GCMParameterSpec(128, nonce))
+            init(mode, aes, GCMParameterSpec(TAG_SIZE * Byte.SIZE_BITS, nonce))
             updateAAD(id.toString().toByteArray())
         }
 
@@ -172,7 +188,6 @@ class EmailPayloadCrypto(
 
     private companion object {
         const val NONCE_SIZE = 12
+        const val TAG_SIZE = 16
     }
 }
-
-class PayloadCryptoFailure : RuntimeException("Stored email payload cannot be decrypted")
