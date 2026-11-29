@@ -27,7 +27,9 @@ import org.apache.kafka.common.serialization.StringDeserializer
 import org.assertj.core.api.Assertions.assertThat
 import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.eq
@@ -134,6 +136,221 @@ class DeliveryIntegrationTest {
         assertProblem(accept(body, token(), idempotencyKey = "invalid"), 400, "VALIDATION_FAILED")
         assertProblem(accept("{}", token()), 400, "VALIDATION_FAILED")
         assertProblem(accept("{", token()), 400, "VALIDATION_FAILED")
+    }
+
+    @Nested
+    inner class WebNotifications {
+        @Test
+        fun `user notifications are idempotent private and replayed after reconnect`() {
+            val user = "01a22161-fe80-7000-8000-00000000a801"
+            val other = "01a22161-fe80-7000-8000-00000000a802"
+            val path = "/api/v1/notifications"
+            val read = token(scope = "notification:read", client = "web-bff", subject = user)
+            val write = token(scope = "notification:write", client = "web-bff", subject = user)
+            val otherRead = token(scope = "notification:read", client = "web-bff", subject = other)
+            val otherWrite = token(scope = "notification:write", client = "web-bff", subject = other)
+
+            assertProblem(webRequest(path, null), 401, "AUTH_UNAUTHENTICATED")
+            assertProblem(webRequest(path, write), 403, "AUTH_INSUFFICIENT_SCOPE")
+            assertProblem(webRequest(path, token(scope = "notification:read")), 403, "AUTH_FORBIDDEN")
+            assertProblem(webRequest("$path?cursor=invalid", read), 400, "PAGINATION_CURSOR_INVALID")
+            assertProblem(webRequest("$path?limit=101", read), 400, "VALIDATION_FAILED")
+            sendBadge(user, "01a22161-fe80-7000-8000-00000000a811")
+            sendBadge(user, "01a22161-fe80-7000-8000-00000000a811")
+            await().atMost(Duration.ofSeconds(30)).untilAsserted {
+                assertThat(webRequest("$path/unread-count", read).body()).isEqualTo("""{"count":1}""")
+            }
+            val first =
+                mapper
+                    .readTree(webRequest(path, read).body())
+                    .path("items")
+                    .get(0)
+                    .path("notificationId")
+                    .asString()
+            sendBadge(user, "01a22161-fe80-7000-8000-00000000a812")
+            await().atMost(Duration.ofSeconds(30)).untilAsserted {
+                assertThat(webRequest("$path/unread-count", read).body()).isEqualTo("""{"count":2}""")
+            }
+
+            val firstPage = mapper.readTree(webRequest("$path?limit=1", read).body())
+            val second =
+                firstPage
+                    .path("items")
+                    .get(0)
+                    .path("notificationId")
+                    .asString()
+            val cursor = firstPage.path("nextCursor").asString()
+            val secondPage = mapper.readTree(webRequest("$path?limit=1&cursor=$cursor", read).body())
+            assertThat(
+                secondPage
+                    .path("items")
+                    .get(0)
+                    .path("notificationId")
+                    .asString(),
+            ).isEqualTo(first)
+            assertProblem(webRequest("$path?cursor=$cursor", otherRead), 400, "PAGINATION_CURSOR_INVALID")
+            assertProblem(webRequest("$path/$first", otherWrite, """{"read":true}"""), 404, "NOTIFICATION_NOT_FOUND")
+            assertProblem(webRequest("$path/$first", write, """{"read":false}"""), 400, "VALIDATION_FAILED")
+            val marked = webRequest("$path/$first", write, """{"read":true}""")
+            assertThat(marked.statusCode()).isEqualTo(200)
+            assertThat(webRequest("$path/$first", write, """{"read":true}""").body()).isEqualTo(marked.body())
+            val unreadItems = mapper.readTree(webRequest("$path?unreadOnly=true", read).body()).path("items")
+            assertThat(unreadItems.size()).isEqualTo(1)
+
+            assertReplay(first, second, read)
+            assertThat(webRequest("$path/unread-count", otherRead).body()).isEqualTo("""{"count":0}""")
+        }
+
+        @Test
+        @Timeout(40)
+        fun `live stream sends a heartbeat and a new event before the token expires`() {
+            val user = "01a22161-fe80-7000-8000-00000000a805"
+            val token = token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = 12)
+            val request = webBuilder("/api/v1/notification-stream", token).build()
+            val response = http.send(request, HttpResponse.BodyHandlers.ofLines())
+            assertThat(response.statusCode()).isEqualTo(200)
+            response.body().use { lines ->
+                val iterator = lines.iterator()
+                assertThat(iterator.next()).isEqualTo(": ping")
+                sendBadge(user, "01a22161-fe80-7000-8000-00000000a815")
+                val remaining = iterator.asSequence().toList()
+                assertThat(remaining).contains("event:notification.created")
+                assertThat(remaining.any { it.startsWith("data:") && "BADGE_AWARDED" in it }).isTrue()
+            }
+        }
+
+        @Test
+        fun `invalid domain envelope is reported with the event ID instead of the aggregate ID`() {
+            val eventId = "01a22161-fe80-7000-8000-00000000a816"
+            val user = "01a22161-fe80-7000-8000-00000000a806"
+            val sent = sendBadge(user, eventId, specVersion = "0.3")
+            val deadLetter =
+                readRecord(DLT) {
+                    pointsTo(it, sent.partition(), sent.offset()) &&
+                        mapper.readTree(it.value()).path("topic").asString() == sent.topic()
+                }
+            val failure = mapper.readTree(deadLetter.value())
+            assertThat(failure.path("eventId").asString()).isEqualTo(eventId)
+            assertThat(failure.path("topic").asString()).isEqualTo("badge.award.events")
+        }
+
+        @Test
+        fun `challenge and level contracts produce matching notification parameters`() {
+            val topics =
+                mapOf(
+                    "challenge-completed.json" to "challenge.participation.events",
+                    "level-increased.json" to "reward.level.events",
+                )
+            topics.forEach { (fixture, topic) ->
+                val event = checkNotNull(javaClass.getResource("/web-notification/$fixture")).readText()
+                val key = mapper.readTree(event).path("partitionkey").asString()
+                val record =
+                    org.apache.kafka.clients.producer
+                        .ProducerRecord(topic, key, event)
+                record.headers().add("content-type", "application/cloudevents+json; charset=UTF-8".toByteArray())
+                producer.send(record).get(10, TimeUnit.SECONDS)
+            }
+            val user = "01a22161-fe80-7000-8000-00000000a001"
+            val read = token(scope = "notification:read", client = "web-bff", subject = user)
+            await().atMost(Duration.ofSeconds(30)).untilAsserted {
+                val items = mapper.readTree(webRequest("/api/v1/notifications", read).body()).path("items")
+                val byCategory = items.associateBy { it.path("category").asString() }
+                val challenge = byCategory["CHALLENGE_COMPLETED"]?.path("params")
+                assertThat(challenge?.path("challengeId")?.asString()).isEqualTo("01a22161-fe80-7000-8000-00000000c001")
+                val level = byCategory["LEVEL_INCREASED"]?.path("params")
+                assertThat(level?.path("newLevel")?.asInt()).isEqualTo(2)
+            }
+        }
+
+        @Test
+        fun `read patch rejects an uppercase ID and an unsupported content type`() {
+            val user = "01a22161-fe80-7000-8000-00000000a805"
+            val write = token(scope = "notification:write", client = "web-bff", subject = user)
+            val path = "/api/v1/notifications/$user"
+            val uppercase = "/api/v1/notifications/${user.uppercase()}"
+            assertProblem(webRequest(uppercase, write, """{"read":true}"""), 400, "VALIDATION_FAILED")
+            val request =
+                webBuilder(path, write)
+                    .header("Content-Type", "text/plain")
+                    .method("PATCH", HttpRequest.BodyPublishers.ofString("""{"read":true}"""))
+                    .build()
+            assertProblem(http.send(request, HttpResponse.BodyHandlers.ofString()), 415, "UNSUPPORTED_MEDIA_TYPE")
+        }
+
+        private fun assertReplay(
+            first: String,
+            second: String,
+            read: String,
+        ) {
+            val reconnect =
+                webBuilder("/api/v1/notification-stream", read)
+                    .header("Last-Event-ID", first)
+                    .build()
+            val stream = http.send(reconnect, HttpResponse.BodyHandlers.ofLines())
+            stream.body().use { lines ->
+                assertThat(stream.statusCode()).isEqualTo(200)
+                assertThat(lines.limit(3).toList()).startsWith("id:$second", "event:notification.created")
+            }
+        }
+
+        private fun webRequest(
+            path: String,
+            token: String?,
+            patch: String? = null,
+        ): HttpResponse<String> {
+            val request = webBuilder(path, token)
+            if (patch != null) {
+                request.header("Content-Type", "application/merge-patch+json")
+                request.method("PATCH", HttpRequest.BodyPublishers.ofString(patch))
+            }
+            return http.send(request.build(), HttpResponse.BodyHandlers.ofString())
+        }
+
+        private fun webBuilder(
+            path: String,
+            token: String?,
+        ): HttpRequest.Builder =
+            HttpRequest
+                .newBuilder(URI("http://127.0.0.1:$port$path"))
+                .timeout(Duration.ofSeconds(10))
+                .apply { if (token != null) header("Authorization", "Bearer $token") }
+
+        private fun sendBadge(
+            user: String,
+            id: String,
+            specVersion: String = "1.0",
+        ): org.apache.kafka.clients.producer.RecordMetadata {
+            val award = "01a22161-fe80-7000-8000-00000000a820"
+            val event =
+                """
+                {
+                  "specversion": "$specVersion",
+                  "id": "$id",
+                  "source": "/badge-service",
+                  "type": "badge.award.granted.v1",
+                  "subject": "award/$award",
+                  "time": "2026-11-28T10:00:03Z",
+                  "datacontenttype": "application/json",
+                  "dataschema": "urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
+                  "partitionkey": "$award",
+                  "data": {
+                    "awardId": "$award",
+                    "badgeId": "01a22161-fe80-7000-8000-00000000a821",
+                    "userId": "$user",
+                    "tier": null,
+                    "badgeVisibility": "PUBLIC",
+                    "awardSequence": 1,
+                    "source": {"type": "ADMIN_MANUAL", "id": null},
+                    "grantedAt": "2026-11-28T10:00:03Z"
+                  }
+                }
+                """.trimIndent()
+            val record =
+                org.apache.kafka.clients.producer
+                    .ProducerRecord("badge.award.events", award, event)
+            record.headers().add("content-type", "application/cloudevents+json; charset=UTF-8".toByteArray())
+            return producer.send(record).get(10, TimeUnit.SECONDS).recordMetadata
+        }
     }
 
     @Test
@@ -346,7 +563,7 @@ class DeliveryIntegrationTest {
         val inbox = JdbcDeliveryInbox(jdbc, 3)
         assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
         inbox.retry(id, RetryableDelivery(Reason.RATE_LIMITED, Duration.ofMinutes(2)))
-        val container = listeners.listenerContainers.single()
+        val container = listeners.listenerContainers.single { it.groupId == "test-notification" }
         val blocked = TopicPartition(TOPIC, 0)
 
         try {
@@ -418,7 +635,7 @@ class DeliveryIntegrationTest {
         assertThat(response.headers().firstValue("Content-Type")).hasValue("application/problem+json")
         val problem = mapper.readTree(response.body())
         assertThat(problem.path("code").asString()).isEqualTo(code)
-        assertThat(problem.path("instance").asString()).isEqualTo("/api/v1/emails")
+        assertThat(problem.path("instance").asString()).isEqualTo(response.request().uri().rawPath)
         assertThat(problem.path("traceId").asString()).matches("[0-9a-f]{32}")
     }
 
@@ -490,6 +707,8 @@ class DeliveryIntegrationTest {
         audience: String = "notification-service",
         scope: String = "notification.email:send",
         client: String = "svc-auth-service",
+        subject: String = client,
+        expiresInSeconds: Long = 600,
     ): String {
         val header =
             JWSHeader
@@ -501,10 +720,10 @@ class DeliveryIntegrationTest {
             JWTClaimsSet
                 .Builder()
                 .issuer(issuerUrl())
-                .subject(client)
+                .subject(subject)
                 .audience(audience)
                 .issueTime(Date())
-                .expirationTime(Date.from(Instant.now().plusSeconds(600)))
+                .expirationTime(Date.from(Instant.now().plusSeconds(expiresInSeconds)))
                 .jwtID(UUID.randomUUID().toString())
                 .claim("client_id", client)
                 .claim("scope", scope)

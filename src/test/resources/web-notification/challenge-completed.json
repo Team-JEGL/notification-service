@@ -1,0 +1,36 @@
+{
+  "specversion": "1.0",
+  "id": "01a22161-fe80-7000-8000-0000000ee005",
+  "source": "/challenge-service",
+  "type": "challenge.participation.completed.v1",
+  "subject": "participation/01a22161-fe80-7000-8000-00000000c101",
+  "time": "2026-11-28T10:00:00Z",
+  "datacontenttype": "application/json",
+  "dataschema": "urn:team-jegl:contracts:challenge-service:event:challenge.participation.completed.v1",
+  "partitionkey": "01a22161-fe80-7000-8000-00000000c101",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "data": {
+    "participationId": "01a22161-fe80-7000-8000-00000000c101",
+    "challengeId": "01a22161-fe80-7000-8000-00000000c001",
+    "challengeVersion": 1,
+    "userId": "01a22161-fe80-7000-8000-00000000a001",
+    "completionId": "01a22161-fe80-7000-8000-00000000c201",
+    "completionSequence": 1,
+    "progressMode": "MANUAL",
+    "completedAt": "2026-11-28T10:00:00Z",
+    "rewards": [
+      {
+        "kind": "EXPERIENCE",
+        "amount": 10
+      },
+      {
+        "kind": "POINT",
+        "amount": 10
+      },
+      {
+        "kind": "BADGE",
+        "badgeId": "01a22161-fe80-7000-8000-00000000b001"
+      }
+    ]
+  }
+}

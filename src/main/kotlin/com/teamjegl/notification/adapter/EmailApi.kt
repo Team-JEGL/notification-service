@@ -45,6 +45,8 @@ enum class ApiProblem(
     UNAUTHENTICATED(401, "AUTH_UNAUTHENTICATED", "Unauthenticated"),
     SCOPE(403, "AUTH_INSUFFICIENT_SCOPE", "Insufficient scope"),
     FORBIDDEN(403, "AUTH_FORBIDDEN", "Forbidden"),
+    CURSOR(400, "PAGINATION_CURSOR_INVALID", "Invalid pagination cursor"),
+    NOTIFICATION_NOT_FOUND(404, "NOTIFICATION_NOT_FOUND", "Notification not found"),
     KEY_BUSY(409, "IDEMPOTENCY_REQUEST_IN_PROGRESS", "Idempotency request in progress"),
     KEY_MISMATCH(422, "IDEMPOTENCY_KEY_MISMATCH", "Idempotency key mismatch"),
     UNAVAILABLE(503, "DEPENDENCY_UNAVAILABLE", "Dependency unavailable"),
