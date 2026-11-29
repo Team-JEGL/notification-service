@@ -1,0 +1,53 @@
+spring:
+  application:
+    name: notification-service
+  kafka:
+    consumer:
+      enable-auto-commit: false
+      max-poll-records: 10
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      ack-mode: record
+      log-container-config: false
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        max.block.ms: 5000
+        delivery.timeout.ms: 8000
+        request.timeout.ms: 5000
+  task:
+    scheduling:
+      pool:
+        size: 2
+  mail:
+    properties:
+      mail.smtp.connectiontimeout: 5000
+      mail.smtp.timeout: 5000
+      mail.smtp.writetimeout: 5000
+
+logging:
+  structured:
+    format:
+      console: logstash
+
+notification:
+  provider: ${NOTIFICATION_PROVIDER}
+  from: ${NOTIFICATION_FROM}
+  delivery-topic: ${NOTIFICATION_DELIVERY_TOPIC}
+  outbox-poll-ms: ${NOTIFICATION_OUTBOX_POLL_MS:500}
+  consumer-group: ${NOTIFICATION_CONSUMER_GROUP}
+  dlt-topic: ${NOTIFICATION_DLT_TOPIC}
+  payload-key: ${NOTIFICATION_PAYLOAD_KEY}
+  max-attempts: ${NOTIFICATION_MAX_ATTEMPTS:8}
+  retry-delay-ms: ${NOTIFICATION_RETRY_DELAY_MS:30000}
+  jwt:
+    issuer: ${NOTIFICATION_JWT_ISSUER}
+    jwks: ${NOTIFICATION_JWT_JWKS}
+    client-id: ${NOTIFICATION_JWT_CLIENT_ID:svc-auth-service}
+  resend:
+    endpoint: ${NOTIFICATION_RESEND_ENDPOINT:}
+    api-key: ${NOTIFICATION_RESEND_API_KEY:}

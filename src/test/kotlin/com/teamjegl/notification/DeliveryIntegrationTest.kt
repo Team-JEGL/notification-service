@@ -1,0 +1,342 @@
+package com.teamjegl.notification
+
+import com.nimbusds.jose.JOSEObjectType
+import com.nimbusds.jose.JWSAlgorithm
+import com.nimbusds.jose.JWSHeader
+import com.nimbusds.jose.crypto.RSASSASigner
+import com.nimbusds.jose.jwk.JWKSet
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
+import com.nimbusds.jwt.JWTClaimsSet
+import com.nimbusds.jwt.SignedJWT
+import com.sun.net.httpserver.HttpServer
+import com.teamjegl.notification.adapter.JdbcDeliveryInbox
+import com.teamjegl.notification.application.Claim
+import com.teamjegl.notification.application.DeferredDelivery
+import com.teamjegl.notification.application.Reason
+import com.teamjegl.notification.application.RetryableDelivery
+import com.teamjegl.notification.application.TerminalDelivery
+import org.apache.kafka.clients.consumer.ConsumerRecord
+import org.apache.kafka.clients.consumer.KafkaConsumer
+import org.apache.kafka.common.serialization.StringDeserializer
+import org.assertj.core.api.Assertions.assertThat
+import org.awaitility.Awaitility.await
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.kafka.core.KafkaTemplate
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import org.testcontainers.containers.GenericContainer
+import org.testcontainers.kafka.KafkaContainer
+import org.testcontainers.lifecycle.Startables
+import org.testcontainers.postgresql.PostgreSQLContainer
+import org.testcontainers.utility.DockerImageName
+import tools.jackson.databind.json.JsonMapper
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
+import java.time.Instant
+import java.util.Base64
+import java.util.Date
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class DeliveryIntegrationTest {
+    @Autowired
+    private lateinit var producer: KafkaTemplate<String, String>
+
+    @Autowired
+    private lateinit var jdbc: JdbcClient
+
+    @Autowired
+    private lateinit var mapper: JsonMapper
+
+    @LocalServerPort
+    private var port = 0
+
+    private val http = HttpClient.newHttpClient()
+
+    @Test
+    fun `REST acceptance is idempotent and delivers via Kafka without storing plaintext`() {
+        val body = requestBody("recipient@example.test")
+        val token = token()
+        val initial = accept(body, token)
+        assertThat(initial.statusCode()).isEqualTo(202)
+        val id = mapper.readTree(initial.body()).path("deliveryId").asString()
+        assertThat(UUID.fromString(id).version()).isEqualTo(7)
+        assertThat(accept(body, token).body()).isEqualTo(initial.body())
+        assertProblem(accept(requestBody("other@example.test"), token), 422, "IDEMPOTENCY_KEY_MISMATCH")
+
+        assertThat(readRecord(TOPIC) { it.key() == id }.value()).isEqualTo("""{"deliveryId":"$id"}""")
+        await().atMost(Duration.ofSeconds(30)).untilAsserted {
+            assertThat(state(id)).isEqualTo("SENT")
+            assertThat(mailCount()).isEqualTo(1)
+        }
+        assertThat(requestField(id, "encrypted_payload IS NULL")).isTrue()
+        assertThat(requestField(id, "published_at IS NOT NULL")).isTrue()
+        assertThat(JdbcDeliveryInbox(jdbc, 3).claim(UUID.fromString(id))).isEqualTo(Claim.SENT)
+        val duplicate = producer.send(TOPIC, id, """{"deliveryId":"$id"}""").get(10, TimeUnit.SECONDS).recordMetadata
+        val malformed =
+            producer
+                .send(TOPIC, duplicate.partition(), null, "invalid mail data")
+                .get(10, TimeUnit.SECONDS)
+                .recordMetadata
+        val failure = mapper.readTree(readRecord(DLT) { it.key() == null }.value())
+        assertThat(failure.path("reason").asString()).isEqualTo("INVALID_EVENT")
+        assertThat(failure.path("topic").asString()).isEqualTo(TOPIC)
+        assertThat(failure.path("eventId").isNull).isTrue()
+        assertThat(failure.path("partition").asInt()).isEqualTo(malformed.partition())
+        assertThat(failure.path("offset").asLong()).isEqualTo(malformed.offset())
+        assertThat(mailCount()).isEqualTo(1)
+    }
+
+    @Test
+    fun `missing invalid and unauthorized service tokens are rejected before processing`() {
+        val body = requestBody("recipient@example.test")
+        assertProblem(accept(body, null), 401, "AUTH_UNAUTHENTICATED")
+        assertProblem(accept(body, "invalid"), 401, "AUTH_UNAUTHENTICATED")
+        assertProblem(accept(body, token(audience = "user-service")), 401, "AUTH_UNAUTHENTICATED")
+        assertProblem(accept(body, token(scope = "notification:read")), 403, "AUTH_INSUFFICIENT_SCOPE")
+        assertProblem(accept(body, token(client = "other-service")), 403, "AUTH_FORBIDDEN")
+        assertProblem(accept(body, token(), idempotencyKey = "invalid"), 400, "VALIDATION_FAILED")
+        assertProblem(accept("{}", token()), 400, "VALIDATION_FAILED")
+        assertProblem(accept("{", token()), 400, "VALIDATION_FAILED")
+    }
+
+    @Test
+    fun `unfinished attempts remain blocked after worker recreation`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a002")
+        assertThat(JdbcDeliveryInbox(jdbc, 3).claim(id)).isEqualTo(Claim.ACQUIRED)
+        assertThat(JdbcDeliveryInbox(jdbc, 3).claim(id)).isEqualTo(Claim.UNAVAILABLE)
+    }
+
+    @Test
+    fun `retry delay survives restart and exhausted definite failure is stored`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a003")
+        val inbox = JdbcDeliveryInbox(jdbc, 2)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        val delay = Duration.ofMinutes(3)
+        assertThat(inbox.retry(id, RetryableDelivery(Reason.RATE_LIMITED, delay))).isEqualTo(delay)
+        val restarted = JdbcDeliveryInbox(jdbc, 2)
+        val deferred = assertThrows<DeferredDelivery> { restarted.claim(id) }
+        assertThat(deferred.delay).isBetween(Duration.ofMinutes(2), delay)
+        jdbc
+            .sql("UPDATE delivery_inbox SET next_attempt_at = now() WHERE event_id = :id")
+            .param("id", id)
+            .update()
+        assertThat(restarted.claim(id)).isEqualTo(Claim.ACQUIRED)
+        val failure = assertThrows<TerminalDelivery> { restarted.retry(id, RetryableDelivery(Reason.RATE_LIMITED)) }
+        assertThat(failure.reason).isEqualTo(Reason.RETRY_EXHAUSTED)
+        assertThat(state(id.toString())).isEqualTo("FAILED")
+    }
+
+    @Test
+    fun `prior uncertain acceptance survives a later known rejection`() {
+        val id = UUID.fromString("01a22161-fe80-7000-8000-00000000a005")
+        val inbox = JdbcDeliveryInbox(jdbc, 3, 1)
+        assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        inbox.retry(id, RetryableDelivery(Reason.ACCEPTANCE_UNKNOWN))
+        await().atMost(Duration.ofSeconds(3)).untilAsserted {
+            assertThat(inbox.claim(id)).isEqualTo(Claim.ACQUIRED)
+        }
+        assertThat(inbox.failed(id, Reason.PROVIDER_REJECTED)).isEqualTo(Reason.ACCEPTANCE_UNKNOWN)
+        assertThat(state(id.toString())).isEqualTo("SENDING")
+        inbox.sent(id, "mock-provider-id")
+        assertThat(requestReceipt(id)).isEqualTo("mock-provider-id")
+    }
+
+    @Test
+    fun `final failure removes payload and DLT identifies the accepted request`() {
+        val expired = requestBody("recipient@example.test").replace(expiry.toString(), Instant.EPOCH.toString())
+        val response = accept(expired, token(), idempotencyKey = "01a22161-fe80-7000-8000-00000000a004")
+        assertThat(response.statusCode()).isEqualTo(202)
+        val id = mapper.readTree(response.body()).path("deliveryId").asString()
+        val pointer = mapper.readTree(readRecord(DLT) { it.key() == id }.value())
+        assertThat(pointer.path("eventId").asString()).isEqualTo(id)
+        assertThat(pointer.path("reason").asString()).isEqualTo("EXPIRED")
+        assertThat(state(id)).isEqualTo("FAILED")
+        assertThat(requestField(id, "encrypted_payload IS NULL")).isTrue()
+    }
+
+    private fun accept(
+        body: String,
+        token: String?,
+        idempotencyKey: String = KEY_ID,
+    ): HttpResponse<String> {
+        val request =
+            HttpRequest
+                .newBuilder(URI.create("http://127.0.0.1:$port/api/v1/emails"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", idempotencyKey)
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+        token?.let { request.header("Authorization", "Bearer $it") }
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString())
+    }
+
+    private fun assertProblem(
+        response: HttpResponse<String>,
+        status: Int,
+        code: String,
+    ) {
+        assertThat(response.statusCode()).isEqualTo(status)
+        assertThat(response.headers().firstValue("Content-Type")).hasValue("application/problem+json")
+        val problem = mapper.readTree(response.body())
+        assertThat(problem.path("code").asString()).isEqualTo(code)
+        assertThat(problem.path("instance").asString()).isEqualTo("/api/v1/emails")
+        assertThat(problem.path("traceId").asString()).matches("[0-9a-f]{32}")
+    }
+
+    private fun requestBody(recipient: String): String =
+        """
+        {
+          "userId":"01a22161-fe80-7000-8000-00000000a001",
+          "recipient":"$recipient",
+          "template":"EMAIL_VERIFICATION",
+          "locale":"ko-KR",
+          "params":{"actionUrl":"https://auth.example.test/verify?token=example","expiresAt":"$expiry"}
+        }
+        """.trimIndent()
+
+    private fun state(id: String): String =
+        jdbc
+            .sql("SELECT state FROM delivery_inbox WHERE event_id = :id")
+            .param("id", UUID.fromString(id))
+            .query(String::class.java)
+            .optional()
+            .orElse("pending")
+
+    private fun requestReceipt(id: UUID): String =
+        jdbc
+            .sql("SELECT provider_id FROM delivery_inbox WHERE event_id = :id")
+            .param("id", id)
+            .query(String::class.java)
+            .single()
+
+    private fun requestField(
+        id: String,
+        field: String,
+    ): Boolean =
+        jdbc
+            .sql("SELECT $field FROM email_request WHERE delivery_id = :id")
+            .param("id", UUID.fromString(id))
+            .query(Boolean::class.javaObjectType)
+            .single()
+
+    private fun readRecord(
+        topic: String,
+        predicate: (ConsumerRecord<String, String>) -> Boolean = { true },
+    ): ConsumerRecord<String, String> {
+        val props =
+            mapOf(
+                "bootstrap.servers" to kafka.bootstrapServers,
+                "group.id" to "verify-${UUID.randomUUID()}",
+                "auto.offset.reset" to "earliest",
+            )
+        KafkaConsumer(props, StringDeserializer(), StringDeserializer()).use { consumer ->
+            consumer.subscribe(listOf(topic))
+            return checkNotNull(
+                await().atMost(Duration.ofSeconds(30)).until(
+                    { consumer.poll(Duration.ofMillis(250)).firstOrNull(predicate) },
+                    { it != null },
+                ),
+            )
+        }
+    }
+
+    private fun mailCount(): Int {
+        val endpoint = URI.create("http://${mailpit.host}:${mailpit.getMappedPort(8025)}/api/v1/messages")
+        val request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(3)).build()
+        val response = http.send(request, HttpResponse.BodyHandlers.ofString())
+        return mapper.readTree(response.body()).path("total").asInt()
+    }
+
+    private fun token(
+        audience: String = "notification-service",
+        scope: String = "notification.email:send",
+        client: String = "svc-auth-service",
+    ): String {
+        val header =
+            JWSHeader
+                .Builder(JWSAlgorithm.RS256)
+                .keyID(signingKey.keyID)
+                .type(accessTokenType)
+                .build()
+        val claims =
+            JWTClaimsSet
+                .Builder()
+                .issuer(issuerUrl())
+                .subject(client)
+                .audience(audience)
+                .issueTime(Date())
+                .expirationTime(Date.from(Instant.now().plusSeconds(600)))
+                .jwtID(UUID.randomUUID().toString())
+                .claim("client_id", client)
+                .claim("scope", scope)
+                .build()
+        return SignedJWT(header, claims).apply { sign(RSASSASigner(signingKey)) }.serialize()
+    }
+
+    companion object {
+        private const val KEY_ID = "01a22161-fe80-7000-8000-00000000a001"
+        private const val TOPIC = "test.email.deliveries"
+        private const val DLT = "test.email.failures"
+        private val accessTokenType = JOSEObjectType("at+jwt")
+        private val expiry = Instant.now().plusSeconds(600)
+        private val payloadKey = ByteArray(32) { it.toByte() }
+        private val signingKey = RSAKeyGenerator(2048).keyID("test-issuer").generate()
+        private val issuer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val kafka = KafkaContainer(DockerImageName.parse("apache/kafka-native:4.0.0"))
+        private val postgres = PostgreSQLContainer("postgres:17.6-alpine")
+        private val mailpit =
+            GenericContainer<Nothing>(DockerImageName.parse("axllent/mailpit:v1.27.11")).apply {
+                setExposedPorts(listOf(1025, 8025))
+            }
+
+        private fun issuerUrl(): String = "http://127.0.0.1:${issuer.address.port}"
+
+        @JvmStatic
+        @DynamicPropertySource
+        fun configure(registry: DynamicPropertyRegistry) {
+            Startables.deepStart(kafka, postgres, mailpit).get(120, TimeUnit.SECONDS)
+            issuer.createContext("/jwks") { exchange ->
+                exchange.use {
+                    val jwks = JWKSet(signingKey.toPublicJWK()).toString().toByteArray()
+                    exchange.responseHeaders.set("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, jwks.size.toLong())
+                    exchange.responseBody.write(jwks)
+                }
+            }
+            issuer.start()
+            registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers)
+            registry.add("spring.datasource.url", postgres::getJdbcUrl)
+            registry.add("spring.datasource.username", postgres::getUsername)
+            registry.add("spring.datasource.password", postgres::getPassword)
+            registry.add("spring.mail.host", mailpit::getHost)
+            registry.add("spring.mail.port") { mailpit.getMappedPort(1025) }
+            registry.add("notification.provider") { "smtp" }
+            registry.add("notification.from") { "sender@example.test" }
+            registry.add("notification.delivery-topic") { TOPIC }
+            registry.add("notification.dlt-topic") { DLT }
+            registry.add("notification.consumer-group") { "test-notification" }
+            registry.add("notification.payload-key") { Base64.getEncoder().encodeToString(payloadKey) }
+            registry.add("notification.jwt.issuer", ::issuerUrl)
+            registry.add("notification.jwt.jwks") { "${issuerUrl()}/jwks" }
+        }
+
+        @JvmStatic
+        @AfterAll
+        fun stopContainers() {
+            issuer.stop(0)
+            listOf(mailpit, postgres, kafka).forEach { it.stop() }
+        }
+    }
+}
