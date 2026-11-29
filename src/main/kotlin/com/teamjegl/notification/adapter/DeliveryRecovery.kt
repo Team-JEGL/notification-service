@@ -17,6 +17,7 @@ import org.springframework.kafka.listener.ListenerContainerPauseService
 import org.springframework.kafka.listener.MessageListenerContainer
 import org.springframework.scheduling.TaskScheduler
 import org.springframework.util.backoff.ExponentialBackOff
+import tools.jackson.core.JacksonException
 import tools.jackson.databind.json.JsonMapper
 import java.util.concurrent.TimeUnit
 
@@ -99,7 +100,7 @@ class DeliveryDeadLetter(
         failure: Exception,
     ) {
         val reason = failure.findCause<TerminalDelivery>()?.reason ?: Reason.INVALID_EVENT
-        val eventId = (record.key() as? String)?.takeIf(uuidV7::matches)
+        val eventId = eventId(record)?.takeIf(uuidV7::matches)
         val pointer =
             mapOf(
                 "topic" to record.topic(),
@@ -112,6 +113,22 @@ class DeliveryDeadLetter(
         val sent = if (eventId == null) kafka.send(topic, payload) else kafka.send(topic, eventId, payload)
         sent.get(10, TimeUnit.SECONDS)
     }
+
+    private fun eventId(record: ConsumerRecord<*, *>): String? =
+        when (record.topic()) {
+            CHALLENGE_TOPIC, BADGE_TOPIC, LEVEL_TOPIC -> {
+                val payload = record.value() as? String
+                try {
+                    payload?.let { mapper.readTree(it).path("id").asString("") }
+                } catch (_: JacksonException) {
+                    null
+                }
+            }
+
+            else -> {
+                record.key() as? String
+            }
+        }
 }
 
 private inline fun <reified T : Throwable> Throwable?.findCause(): T? =

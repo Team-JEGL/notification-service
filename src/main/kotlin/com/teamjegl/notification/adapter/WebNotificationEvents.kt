@@ -12,13 +12,17 @@ import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.util.UUID
 
+internal const val CHALLENGE_TOPIC = "challenge.participation.events"
+internal const val BADGE_TOPIC = "badge.award.events"
+internal const val LEVEL_TOPIC = "reward.level.events"
+
 @Component
 class WebNotificationEvents(
     private val mapper: JsonMapper,
     private val store: WebNotificationStore,
 ) {
     @KafkaListener(
-        topics = ["challenge.participation.events", "badge.award.events", "reward.level.events"],
+        topics = [CHALLENGE_TOPIC, BADGE_TOPIC, LEVEL_TOPIC],
         groupId = "\${notification.consumer-group}.web",
     )
     fun consume(record: ConsumerRecord<String, String>) {
@@ -100,16 +104,16 @@ class WebNotificationEvents(
     ) {
         CHALLENGE(
             "challenge.participation.completed.v1",
-            "challenge.participation.events",
+            CHALLENGE_TOPIC,
             "challenge-service",
             "participation",
             "participationId",
             "CHALLENGE_COMPLETED",
         ),
-        BADGE("badge.award.granted.v1", "badge.award.events", "badge-service", "award", "awardId", "BADGE_AWARDED"),
+        BADGE("badge.award.granted.v1", BADGE_TOPIC, "badge-service", "award", "awardId", "BADGE_AWARDED"),
         LEVEL(
             "reward.level.increased.v1",
-            "reward.level.events",
+            LEVEL_TOPIC,
             "reward-service",
             "user-level",
             "userId",

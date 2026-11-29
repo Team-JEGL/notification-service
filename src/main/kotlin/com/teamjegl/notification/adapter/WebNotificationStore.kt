@@ -65,7 +65,7 @@ class WebNotificationStore(
                     VALUES (:id, :user, :event, :category, CAST(:params AS jsonb))
                     ON CONFLICT (event_id) DO NOTHING
                     """.trimIndent(),
-                ).param("id", newDeliveryId())
+                ).param("id", newUuidV7())
                 .param("user", user)
                 .param("event", event)
                 .param("category", category)

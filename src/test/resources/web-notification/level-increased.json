@@ -1,0 +1,23 @@
+{
+  "specversion": "1.0",
+  "id": "01a22161-fe80-7000-8000-0000000ee008",
+  "source": "/reward-service",
+  "type": "reward.level.increased.v1",
+  "subject": "user-level/01a22161-fe80-7000-8000-00000000a001",
+  "time": "2026-11-28T10:00:02Z",
+  "datacontenttype": "application/json",
+  "dataschema": "urn:team-jegl:contracts:reward-service:event:reward.level.increased.v1",
+  "partitionkey": "01a22161-fe80-7000-8000-00000000a001",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "correlationid": "01a22161-fe80-7000-8000-0000000ee005",
+  "causationid": "01a22161-fe80-7000-8000-0000000ee005",
+  "data": {
+    "userId": "01a22161-fe80-7000-8000-00000000a001",
+    "previousLevel": 1,
+    "newLevel": 2,
+    "totalExperience": 110,
+    "levelPolicyVersion": 1,
+    "triggeringLedgerEntryId": "01a22161-fe80-7000-8000-00000000e001",
+    "increasedAt": "2026-11-28T10:00:02Z"
+  }
+}

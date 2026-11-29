@@ -11,10 +11,8 @@ import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter
 import tools.jackson.databind.JsonNode
-import tools.jackson.databind.json.JsonMapper
-import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 
@@ -30,7 +28,7 @@ data class WebNotificationPage(
 @RestController
 class WebNotificationApi(
     private val store: WebNotificationStore,
-    private val mapper: JsonMapper,
+    private val stream: WebNotificationStream,
 ) {
     @GetMapping(NOTIFICATIONS)
     fun list(
@@ -65,14 +63,15 @@ class WebNotificationApi(
         if (!uuidV7.matches(notificationId) || !validPatch) {
             throw ApiFailure(ApiProblem.INVALID)
         }
-        return store.markRead(user(jwt), UUID.fromString(notificationId)) ?: throw ApiFailure(ApiProblem.NOT_FOUND)
+        val notification = store.markRead(user(jwt), UUID.fromString(notificationId))
+        return notification ?: throw ApiFailure(ApiProblem.NOTIFICATION_NOT_FOUND)
     }
 
     @GetMapping(NOTIFICATION_STREAM, produces = [MediaType.TEXT_EVENT_STREAM_VALUE])
     fun stream(
         @AuthenticationPrincipal jwt: Jwt,
         @RequestHeader("Last-Event-ID", required = false) lastEventId: String?,
-    ): ResponseEntity<StreamingResponseBody> {
+    ): ResponseEntity<SseEmitter> {
         val user = user(jwt)
         val start =
             if (lastEventId == null) {
@@ -86,30 +85,7 @@ class WebNotificationApi(
             .ok()
             .contentType(MediaType.TEXT_EVENT_STREAM)
             .header("Cache-Control", "no-store")
-            .body(
-                StreamingResponseBody { output ->
-                    var position = start
-                    var heartbeat = Instant.EPOCH
-                    while (Instant.now().isBefore(expiresAt)) {
-                        val rows = store.replay(user, position)
-                        for (row in rows) {
-                            if (!Instant.now().isBefore(expiresAt)) return@StreamingResponseBody
-                            val value = row.notification
-                            val data = mapper.writeValueAsString(value)
-                            val frame = "id: ${value.notificationId}\nevent: notification.created\ndata: $data\n\n"
-                            output.write(frame.toByteArray())
-                            position = row.position
-                        }
-                        val now = Instant.now()
-                        if (!now.isBefore(heartbeat)) {
-                            output.write(": ping\n\n".toByteArray())
-                            heartbeat = now.plusSeconds(15)
-                        }
-                        output.flush()
-                        if (rows.isEmpty()) Thread.sleep(1000)
-                    }
-                },
-            )
+            .body(stream.open(user, start, expiresAt))
     }
 
     private fun user(jwt: Jwt): UUID = UUID.fromString(checkNotNull(jwt.subject))
