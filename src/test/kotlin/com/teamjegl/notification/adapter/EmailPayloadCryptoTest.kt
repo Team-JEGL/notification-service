@@ -2,6 +2,7 @@ package com.teamjegl.notification.adapter
 
 import com.teamjegl.notification.application.DeferredDelivery
 import com.teamjegl.notification.application.Reason
+import com.teamjegl.notification.application.RetryableDelivery
 import com.teamjegl.notification.application.TerminalDelivery
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
@@ -31,8 +32,10 @@ class EmailPayloadCryptoTest {
         assertThat(encrypted.decodeToString()).doesNotContain("user@example.test", "token=example")
         assertThat(encrypted).isNotEqualTo(crypto.encrypt(id, input))
         assertThat(crypto.email(id, encrypted).subject).isEqualTo("Reset your password")
-        val mismatched = assertThrows<TerminalDelivery> { crypto.email(UUID.randomUUID(), encrypted) }
-        assertThat(mismatched.reason).isEqualTo(Reason.PAYLOAD_UNAVAILABLE)
+        val wrongKey = EmailPayloadCrypto(mapper, ByteArray(32) { (it + 1).toByte() })
+        val mismatched = assertThrows<RetryableDelivery> { wrongKey.email(id, encrypted) }
+        assertThat(mismatched.message).doesNotContain("user@example.test", "token=example")
+        assertThrows<RetryableDelivery> { crypto.email(UUID.randomUUID(), encrypted) }
         val truncated = assertThrows<TerminalDelivery> { crypto.email(id, byteArrayOf(1)) }
         assertThat(truncated.reason).isEqualTo(Reason.PAYLOAD_UNAVAILABLE)
     }

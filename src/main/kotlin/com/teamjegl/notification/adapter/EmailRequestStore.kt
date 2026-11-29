@@ -2,6 +2,7 @@ package com.teamjegl.notification.adapter
 
 import com.teamjegl.notification.application.Email
 import com.teamjegl.notification.application.Reason
+import com.teamjegl.notification.application.RetryableDelivery
 import com.teamjegl.notification.application.TerminalDelivery
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Component
@@ -12,6 +13,8 @@ import tools.jackson.databind.json.JsonMapper
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.Instant
 import java.util.UUID
 import javax.crypto.Cipher
@@ -74,14 +77,16 @@ class EmailRequestStore(
         jdbc
             .sql(
                 """
-                INSERT INTO email_request (delivery_id, client_id, idempotency_key, request_mac, encrypted_payload)
-                VALUES (:id, :client, :key, :mac, :payload)
+                INSERT INTO email_request (
+                    delivery_id, client_id, idempotency_key, request_mac, encrypted_payload, expires_at
+                ) VALUES (:id, :client, :key, :mac, :payload, :expiresAt)
                 """.trimIndent(),
             ).param("id", id)
             .param("client", clientId)
             .param("key", key)
             .param("mac", mac)
             .param("payload", crypto.encrypt(id, input))
+            .param("expiresAt", OffsetDateTime.ofInstant(input.expiresAt, ZoneOffset.UTC))
             .update()
         return id
     }
@@ -155,7 +160,7 @@ class EmailPayloadCrypto(
             val decryptor = cipher(Cipher.DECRYPT_MODE, id, stored.copyOfRange(0, NONCE_SIZE))
             mapper.readTree(decryptor.doFinal(stored, NONCE_SIZE, stored.size - NONCE_SIZE))
         } catch (_: GeneralSecurityException) {
-            throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
+            throw RetryableDelivery(Reason.PAYLOAD_DECRYPTION)
         } catch (_: JacksonException) {
             throw TerminalDelivery(Reason.PAYLOAD_UNAVAILABLE)
         }

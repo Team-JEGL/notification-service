@@ -30,6 +30,10 @@ class EmailOutbox(
                 .sql(
                     """
                     SELECT delivery_id FROM email_request WHERE published_at IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM delivery_inbox WHERE event_id = delivery_id
+                          AND state = 'READY' AND next_attempt_at > now()
+                    )
                     ORDER BY created_at, delivery_id LIMIT 1 FOR UPDATE SKIP LOCKED
                     """.trimIndent(),
                 ).query(UUID::class.java)

@@ -62,7 +62,7 @@ private class PartitionRetryHandler(
         consumer: Consumer<*, *>,
         container: MessageListenerContainer,
     ) {
-        val failed = records.first()
+        val failed = records.firstOrNull() ?: return
         ScopedValue
             .where(failedPartition, TopicPartition(failed.topic(), failed.partition()))
             .run { super.handleRemaining(thrownException, records, consumer, container) }
@@ -77,7 +77,12 @@ private class PartitionPauseHandler(
         exception: Exception?,
         nextBackOff: Long,
     ) {
-        super.onNextBackOff(checkNotNull(container), failedPartition.get(), retryDelay(exception, nextBackOff))
+        val delay = retryDelay(exception, nextBackOff)
+        if (container == null || !failedPartition.isBound) {
+            super.onNextBackOff(container, exception, delay)
+        } else {
+            super.onNextBackOff(container, failedPartition.get(), delay)
+        }
     }
 }
 
