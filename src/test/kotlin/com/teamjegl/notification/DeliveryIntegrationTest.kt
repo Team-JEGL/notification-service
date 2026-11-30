@@ -197,7 +197,7 @@ class DeliveryIntegrationTest {
             val unreadItems = mapper.readTree(webRequest("$path?unreadOnly=true", read).body()).path("items")
             assertThat(unreadItems.size()).isEqualTo(1)
 
-            assertReplay(first, second, read)
+            assertReplay(first, second, streamToken(user, 4))
             assertThat(webRequest("$path/unread-count", otherRead).body()).isEqualTo("""{"count":0}""")
         }
 
@@ -222,9 +222,9 @@ class DeliveryIntegrationTest {
         @Test
         @Timeout(35)
         fun `stream limits return a problem and expired streams free capacity`() {
-            val first = streamToken("01a22161-fe80-7000-8000-00000000a830", 8)
-            val second = streamToken("01a22161-fe80-7000-8000-00000000a831", 8)
-            val third = streamToken("01a22161-fe80-7000-8000-00000000a832", 30)
+            val first = streamToken("01a22161-fe80-7000-8000-00000000a830", 10)
+            val second = streamToken("01a22161-fe80-7000-8000-00000000a831", 10)
+            val thirdUser = "01a22161-fe80-7000-8000-00000000a832"
             val path = "/api/v1/notification-stream"
             val missing = streamRequest(path, first).header("Last-Event-ID", "01a22161-fe80-7000-8000-00000000a839")
             val invalid = http.send(missing.build(), HttpResponse.BodyHandlers.ofString())
@@ -232,12 +232,12 @@ class DeliveryIntegrationTest {
             withStream(path, first) {
                 assertStreamLimited(path, first)
                 withStream(path, second) {
-                    assertStreamLimited(path, third)
+                    assertStreamLimited(path, streamToken(thirdUser, 4))
+                    await().atMost(Duration.ofSeconds(15)).until {
+                        val request = streamRequest(path, streamToken(thirdUser, 4)).build()
+                        http.send(request, HttpResponse.BodyHandlers.ofString()).statusCode() == 200
+                    }
                 }
-            }
-            await().atMost(Duration.ofSeconds(12)).until {
-                val response = http.send(streamRequest(path, third).build(), HttpResponse.BodyHandlers.ofLines())
-                response.body().use { response.statusCode() == 200 }
             }
         }
 
@@ -338,11 +338,9 @@ class DeliveryIntegrationTest {
                 webBuilder("/api/v1/notification-stream", read)
                     .header("Last-Event-ID", first)
                     .build()
-            val stream = http.send(reconnect, HttpResponse.BodyHandlers.ofLines())
-            stream.body().use { lines ->
-                assertThat(stream.statusCode()).isEqualTo(200)
-                assertThat(lines.limit(3).toList()).startsWith("id:$second", "event:notification.created")
-            }
+            val stream = http.send(reconnect, HttpResponse.BodyHandlers.ofString())
+            assertThat(stream.statusCode()).isEqualTo(200)
+            assertThat(stream.body().lines()).startsWith("id:$second", "event:notification.created")
         }
 
         private fun webRequest(

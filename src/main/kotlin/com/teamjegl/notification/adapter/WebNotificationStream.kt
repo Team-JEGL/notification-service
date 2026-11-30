@@ -9,9 +9,9 @@ import java.io.IOException
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
 
 @Component
 class WebNotificationStream(
@@ -43,18 +43,22 @@ class WebNotificationStream(
         var started = false
         try {
             val start =
-                queryLock.withLock {
-                    if (cursor == null) {
-                        store.latest(user)
-                    } else {
-                        store.position(user, cursor) ?: throw ApiFailure(ApiProblem.INVALID)
-                    }
-                }
+                withQuerySlot { store.streamStart(user, cursor) ?: throw ApiFailure(ApiProblem.INVALID) }
+                    ?: throw ApiFailure(ApiProblem.UNAVAILABLE)
             val emitter = startWorker(user, start, expiresAt)
             started = true
             return emitter
         } finally {
             if (!started) release(user)
+        }
+    }
+
+    private fun <T> withQuerySlot(query: () -> T): T? {
+        if (!queryLock.tryLock(1, TimeUnit.SECONDS)) return null
+        try {
+            return query()
+        } finally {
+            queryLock.unlock()
         }
     }
 
@@ -124,7 +128,7 @@ class WebNotificationStream(
         var position = start
         var heartbeat = Instant.EPOCH
         while (active()) {
-            val rows = queryLock.withLock { if (active()) store.replay(user, position) else null } ?: break
+            val rows = withQuerySlot { if (active()) store.replay(user, position) else emptyList() }.orEmpty()
             for (row in rows) {
                 if (!active()) return
                 val value = row.notification

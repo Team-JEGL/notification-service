@@ -22,7 +22,7 @@ class WebNotificationStoreTest {
                 .load()
                 .migrate()
             val transaction = TransactionTemplate(DataSourceTransactionManager(source))
-            val store = WebNotificationStore(JdbcClient.create(source), transaction, JsonMapper())
+            val store = WebNotificationStore(JdbcClient.create(source), transaction, JsonMapper(), source)
             val user = UUID.randomUUID()
             val other = UUID.randomUUID()
             val event = UUID.randomUUID()

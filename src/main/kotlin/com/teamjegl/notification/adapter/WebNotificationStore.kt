@@ -1,5 +1,6 @@
 package com.teamjegl.notification.adapter
 
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.core.RowMapper
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.stereotype.Component
@@ -8,6 +9,7 @@ import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
 import java.time.Instant
 import java.util.UUID
+import javax.sql.DataSource
 
 data class WebNotification(
     val notificationId: UUID,
@@ -28,7 +30,10 @@ class WebNotificationStore(
     private val jdbc: JdbcClient,
     private val transaction: TransactionTemplate,
     private val mapper: JsonMapper,
+    dataSource: DataSource,
 ) {
+    private val streamJdbc = JdbcClient.create(JdbcTemplate(dataSource).apply { queryTimeout = 2 })
+
     private val rowMapper =
         RowMapper { row, _ ->
             val readAt = row.getTimestamp("read_at")?.toInstant()
@@ -122,8 +127,14 @@ class WebNotificationStore(
     fun position(
         user: UUID,
         id: UUID,
+    ): Long? = position(jdbc, user, id)
+
+    private fun position(
+        client: JdbcClient,
+        user: UUID,
+        id: UUID,
     ): Long? =
-        jdbc
+        client
             .sql("SELECT stream_position FROM web_notification WHERE user_id = :user AND notification_id = :id")
             .param("user", user)
             .param("id", id)
@@ -131,8 +142,13 @@ class WebNotificationStore(
             .optional()
             .orElse(null)
 
-    fun latest(user: UUID): Long =
-        jdbc
+    fun streamStart(
+        user: UUID,
+        cursor: UUID?,
+    ): Long? = if (cursor == null) latest(user) else position(streamJdbc, user, cursor)
+
+    private fun latest(user: UUID): Long =
+        streamJdbc
             .sql("SELECT COALESCE(max(stream_position), 0) FROM web_notification WHERE user_id = :user")
             .param("user", user)
             .query(Long::class.javaObjectType)
@@ -142,7 +158,7 @@ class WebNotificationStore(
         user: UUID,
         after: Long,
     ): List<PositionedNotification> =
-        jdbc
+        streamJdbc
             .sql(
                 """
                 SELECT * FROM web_notification WHERE user_id = :user AND stream_position > :after
