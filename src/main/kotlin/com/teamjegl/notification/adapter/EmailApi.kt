@@ -104,12 +104,9 @@ class EmailApiErrors {
     private fun problem(
         problem: ApiProblem,
         request: HttpServletRequest,
-    ): ResponseEntity<Map<String, Any>> =
-        ResponseEntity
-            .status(problem.status)
-            .contentType(MediaType.APPLICATION_PROBLEM_JSON)
-            .headers { headers ->
-                problem.retryAfterSeconds?.let { headers.set(HttpHeaders.RETRY_AFTER, it.toString()) }
-            }
-            .body(problem.body(request))
+    ): ResponseEntity<Map<String, Any>> {
+        val response = ResponseEntity.status(problem.status).contentType(MediaType.APPLICATION_PROBLEM_JSON)
+        problem.retryAfterSeconds?.let { response.header(HttpHeaders.RETRY_AFTER, it.toString()) }
+        return response.body(problem.body(request))
+    }
 }
