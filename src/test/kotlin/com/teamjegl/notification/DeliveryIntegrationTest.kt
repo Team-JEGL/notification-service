@@ -197,7 +197,7 @@ class DeliveryIntegrationTest {
             val unreadItems = mapper.readTree(webRequest("$path?unreadOnly=true", read).body()).path("items")
             assertThat(unreadItems.size()).isEqualTo(1)
 
-            assertReplay(first, second, read)
+            assertReplay(first, second, streamToken(user, 4))
             assertThat(webRequest("$path/unread-count", otherRead).body()).isEqualTo("""{"count":0}""")
         }
 
@@ -217,6 +217,58 @@ class DeliveryIntegrationTest {
                 assertThat(remaining).contains("event:notification.created")
                 assertThat(remaining.any { it.startsWith("data:") && "BADGE_AWARDED" in it }).isTrue()
             }
+        }
+
+        @Test
+        @Timeout(35)
+        fun `stream limits return a problem and expired streams free capacity`() {
+            val first = streamToken("01a22161-fe80-7000-8000-00000000a830", 10)
+            val second = streamToken("01a22161-fe80-7000-8000-00000000a831", 10)
+            val thirdUser = "01a22161-fe80-7000-8000-00000000a832"
+            val path = "/api/v1/notification-stream"
+            val missing = streamRequest(path, first).header("Last-Event-ID", "01a22161-fe80-7000-8000-00000000a839")
+            val invalid = http.send(missing.build(), HttpResponse.BodyHandlers.ofString())
+            assertProblem(invalid, 400, "VALIDATION_FAILED")
+            withStream(path, first) {
+                assertStreamLimited(path, first)
+                withStream(path, second) {
+                    assertStreamLimited(path, streamToken(thirdUser, 4))
+                    await().atMost(Duration.ofSeconds(15)).until {
+                        val request = streamRequest(path, streamToken(thirdUser, 4)).build()
+                        http.send(request, HttpResponse.BodyHandlers.ofString()).statusCode() == 200
+                    }
+                }
+            }
+        }
+
+        private fun streamToken(
+            user: String,
+            expiresInSeconds: Long,
+        ) = token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = expiresInSeconds)
+
+        private fun streamRequest(
+            path: String,
+            token: String,
+        ) = webBuilder(path, token).header("Accept", "text/event-stream")
+
+        private fun withStream(
+            path: String,
+            token: String,
+            check: () -> Unit,
+        ) {
+            val response = http.send(streamRequest(path, token).build(), HttpResponse.BodyHandlers.ofLines())
+            response.body().use {
+                assertThat(response.statusCode()).isEqualTo(200)
+                check()
+            }
+        }
+
+        private fun assertStreamLimited(
+            path: String,
+            token: String,
+        ) {
+            val response = http.send(streamRequest(path, token).build(), HttpResponse.BodyHandlers.ofString())
+            assertProblem(response, 429, "NOTIFICATION_STREAM_LIMIT_EXCEEDED")
         }
 
         @Test
@@ -286,11 +338,9 @@ class DeliveryIntegrationTest {
                 webBuilder("/api/v1/notification-stream", read)
                     .header("Last-Event-ID", first)
                     .build()
-            val stream = http.send(reconnect, HttpResponse.BodyHandlers.ofLines())
-            stream.body().use { lines ->
-                assertThat(stream.statusCode()).isEqualTo(200)
-                assertThat(lines.limit(3).toList()).startsWith("id:$second", "event:notification.created")
-            }
+            val stream = http.send(reconnect, HttpResponse.BodyHandlers.ofString())
+            assertThat(stream.statusCode()).isEqualTo(200)
+            assertThat(stream.body().lines()).startsWith("id:$second", "event:notification.created")
         }
 
         private fun webRequest(
@@ -774,6 +824,8 @@ class DeliveryIntegrationTest {
             registry.add("notification.delivery-topic") { TOPIC }
             registry.add("notification.dlt-topic") { DLT }
             registry.add("notification.consumer-group") { "test-notification" }
+            registry.add("notification.sse.max-per-user") { 1 }
+            registry.add("notification.sse.max-per-instance") { 2 }
             registry.add("notification.payload-key") { Base64.getEncoder().encodeToString(payloadKey) }
             registry.add("notification.jwt.issuer", ::issuerUrl)
             registry.add("notification.jwt.jwks") { "${issuerUrl()}/jwks" }

@@ -72,20 +72,14 @@ class WebNotificationApi(
         @AuthenticationPrincipal jwt: Jwt,
         @RequestHeader("Last-Event-ID", required = false) lastEventId: String?,
     ): ResponseEntity<SseEmitter> {
-        val user = user(jwt)
-        val start =
-            if (lastEventId == null) {
-                store.latest(user)
-            } else {
-                if (!uuidV7.matches(lastEventId)) throw ApiFailure(ApiProblem.INVALID)
-                store.position(user, UUID.fromString(lastEventId)) ?: throw ApiFailure(ApiProblem.INVALID)
-            }
+        if (lastEventId != null && !uuidV7.matches(lastEventId)) throw ApiFailure(ApiProblem.INVALID)
+        val cursor = lastEventId?.let(UUID::fromString)
         val expiresAt = checkNotNull(jwt.expiresAt)
         return ResponseEntity
             .ok()
             .contentType(MediaType.TEXT_EVENT_STREAM)
             .header("Cache-Control", "no-store")
-            .body(stream.open(user, start, expiresAt))
+            .body(stream.open(user(jwt), cursor, expiresAt))
     }
 
     private fun user(jwt: Jwt): UUID = UUID.fromString(checkNotNull(jwt.subject))

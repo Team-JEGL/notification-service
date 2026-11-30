@@ -49,6 +49,7 @@ enum class ApiProblem(
     NOTIFICATION_NOT_FOUND(404, "NOTIFICATION_NOT_FOUND", "Notification not found"),
     KEY_BUSY(409, "IDEMPOTENCY_REQUEST_IN_PROGRESS", "Idempotency request in progress"),
     KEY_MISMATCH(422, "IDEMPOTENCY_KEY_MISMATCH", "Idempotency key mismatch"),
+    STREAM_CAPACITY(429, "NOTIFICATION_STREAM_LIMIT_EXCEEDED", "Notification stream connection limit exceeded"),
     UNAVAILABLE(503, "DEPENDENCY_UNAVAILABLE", "Dependency unavailable"),
     MEDIA_TYPE(415, "UNSUPPORTED_MEDIA_TYPE", "Unsupported media type"),
     ;
