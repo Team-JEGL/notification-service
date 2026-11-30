@@ -61,8 +61,12 @@ import java.util.Date
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.stream.Stream
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = ["notification.sse.max-connections=1"],
+)
 class DeliveryIntegrationTest {
     @Autowired
     private lateinit var producer: KafkaTemplate<String, String>
@@ -197,7 +201,9 @@ class DeliveryIntegrationTest {
             val unreadItems = mapper.readTree(webRequest("$path?unreadOnly=true", read).body()).path("items")
             assertThat(unreadItems.size()).isEqualTo(1)
 
-            assertReplay(first, second, read)
+            val replayToken =
+                token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = 5)
+            assertReplay(first, second, replayToken)
             assertThat(webRequest("$path/unread-count", otherRead).body()).isEqualTo("""{"count":0}""")
         }
 
@@ -205,9 +211,10 @@ class DeliveryIntegrationTest {
         @Timeout(40)
         fun `live stream sends a heartbeat and a new event before the token expires`() {
             val user = "01a22161-fe80-7000-8000-00000000a805"
-            val token = token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = 12)
+            val token =
+                token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = 12)
             val request = webBuilder("/api/v1/notification-stream", token).build()
-            val response = http.send(request, HttpResponse.BodyHandlers.ofLines())
+            val response = openStream(request)
             assertThat(response.statusCode()).isEqualTo(200)
             response.body().use { lines ->
                 val iterator = lines.iterator()
@@ -216,6 +223,36 @@ class DeliveryIntegrationTest {
                 val remaining = iterator.asSequence().toList()
                 assertThat(remaining).contains("event:notification.created")
                 assertThat(remaining.any { it.startsWith("data:") && "BADGE_AWARDED" in it }).isTrue()
+            }
+        }
+
+        @Test
+        @Timeout(30)
+        fun `stream rejects excess connections and releases capacity at token expiry`() {
+            val user = "01a22161-fe80-7000-8000-00000000a807"
+            val path = "/api/v1/notification-stream"
+            val firstToken =
+                token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = 8)
+            val request = webBuilder(path, firstToken).build()
+            val stream = openStream(request)
+            stream.body().use { lines ->
+                assertThat(stream.statusCode()).isEqualTo(200)
+                val iterator = lines.iterator()
+                assertThat(iterator.next()).isEqualTo(": ping")
+                val other = "01a22161-fe80-7000-8000-00000000a808"
+                val otherToken = token(scope = "notification:read", client = "web-bff", subject = other)
+                val rejected = webBuilder(path, otherToken).header("Accept", "text/event-stream").build()
+                val response = http.send(rejected, HttpResponse.BodyHandlers.ofString())
+                assertProblem(response, 429, "SSE_CONNECTION_LIMIT")
+                assertThat(iterator.asSequence().toList()).containsOnly("")
+            }
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted {
+                val nextToken =
+                    token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = 2)
+                val response = webRequest(path, nextToken)
+                assertThat(response.statusCode()).isEqualTo(200)
+                assertThat(response.body()).contains(": ping")
             }
         }
 
@@ -277,6 +314,20 @@ class DeliveryIntegrationTest {
             assertProblem(http.send(request, HttpResponse.BodyHandlers.ofString()), 415, "UNSUPPORTED_MEDIA_TYPE")
         }
 
+        private fun openStream(request: HttpRequest): HttpResponse<Stream<String>> =
+            checkNotNull(
+                await().atMost(Duration.ofSeconds(3)).until(
+                    {
+                        val response = http.send(request, HttpResponse.BodyHandlers.ofLines())
+                        response.takeUnless { it.statusCode() == 429 } ?: run {
+                            response.body().close()
+                            null
+                        }
+                    },
+                    { it != null },
+                ),
+            )
+
         private fun assertReplay(
             first: String,
             second: String,
@@ -286,10 +337,10 @@ class DeliveryIntegrationTest {
                 webBuilder("/api/v1/notification-stream", read)
                     .header("Last-Event-ID", first)
                     .build()
-            val stream = http.send(reconnect, HttpResponse.BodyHandlers.ofLines())
+            val stream = openStream(reconnect)
             stream.body().use { lines ->
                 assertThat(stream.statusCode()).isEqualTo(200)
-                assertThat(lines.limit(3).toList()).startsWith("id:$second", "event:notification.created")
+                assertThat(lines.toList()).startsWith("id:$second", "event:notification.created")
             }
         }
 

@@ -1,5 +1,6 @@
 package com.teamjegl.notification.adapter
 
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.MediaType
 import org.springframework.stereotype.Component
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter
@@ -8,12 +9,17 @@ import java.io.IOException
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Component
 class WebNotificationStream(
     private val store: WebNotificationStore,
     private val mapper: JsonMapper,
+    @Value("\${notification.sse.max-connections}") maxConnections: Int,
 ) {
+    private val capacity = Semaphore(maxConnections.also { require(it > 0) })
+
     fun open(
         user: UUID,
         start: Long,
@@ -21,14 +27,28 @@ class WebNotificationStream(
     ): SseEmitter {
         val timeout = Duration.between(Instant.now(), expiresAt).toMillis().coerceAtLeast(1)
         val emitter = SseEmitter(timeout)
-        val worker = Thread.ofVirtual().unstarted { send(emitter, user, start, expiresAt) }
+        if (!capacity.tryAcquire()) throw ApiFailure(ApiProblem.STREAM_CAPACITY)
+
+        val stopped = AtomicBoolean()
         emitter.onTimeout {
-            worker.interrupt()
+            stopped.set(true)
             emitter.complete()
         }
-        emitter.onError { worker.interrupt() }
-        emitter.onCompletion { worker.interrupt() }
-        worker.start()
+        emitter.onError { stopped.set(true) }
+        emitter.onCompletion { stopped.set(true) }
+        var started = false
+        try {
+            Thread.startVirtualThread {
+                try {
+                    send(emitter, user, start) { stopped.get() || !Instant.now().isBefore(expiresAt) }
+                } finally {
+                    capacity.release()
+                }
+            }
+            started = true
+        } finally {
+            if (!started) capacity.release()
+        }
         return emitter
     }
 
@@ -38,15 +58,13 @@ class WebNotificationStream(
         emitter: SseEmitter,
         user: UUID,
         start: Long,
-        expiresAt: Instant,
+        finished: () -> Boolean,
     ) {
         try {
-            pump(emitter, user, start, expiresAt)
+            pump(emitter, user, start, finished)
             emitter.complete()
         } catch (_: IOException) {
             // The servlet container notifies Spring when the connection fails.
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
         } catch (failure: RuntimeException) {
             emitter.completeWithError(failure)
         }
@@ -56,14 +74,14 @@ class WebNotificationStream(
         emitter: SseEmitter,
         user: UUID,
         start: Long,
-        expiresAt: Instant,
+        finished: () -> Boolean,
     ) {
         var position = start
         var heartbeat = Instant.EPOCH
-        while (!Thread.currentThread().isInterrupted && Instant.now().isBefore(expiresAt)) {
+        while (!finished()) {
             val rows = store.replay(user, position)
             for (row in rows) {
-                if (!Instant.now().isBefore(expiresAt)) return
+                if (finished()) return
                 val value = row.notification
                 emitter.send(
                     SseEmitter
@@ -74,6 +92,7 @@ class WebNotificationStream(
                 )
                 position = row.position
             }
+            if (finished()) return
             val now = Instant.now()
             if (!now.isBefore(heartbeat)) {
                 emitter.send(SseEmitter.event().comment(" ping"))

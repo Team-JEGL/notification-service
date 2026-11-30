@@ -44,6 +44,8 @@ notification:
   payload-key: ${NOTIFICATION_PAYLOAD_KEY}
   max-attempts: ${NOTIFICATION_MAX_ATTEMPTS:8}
   retry-delay-ms: ${NOTIFICATION_RETRY_DELAY_MS:30000}
+  sse:
+    max-connections: ${NOTIFICATION_SSE_MAX_CONNECTIONS:100}
   jwt:
     issuer: ${NOTIFICATION_JWT_ISSUER}
     jwks: ${NOTIFICATION_JWT_JWKS}

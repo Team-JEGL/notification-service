@@ -24,6 +24,7 @@ Java 25에서 `./gradlew build`를 실행합니다. 테스트에는 Docker가 �
 | `NOTIFICATION_PAYLOAD_KEY` | 32바이트 AES 키의 표준 Base64. 애플리케이션 인스턴스 전체에 같은 Secret을 주입 |
 | `NOTIFICATION_MAX_ATTEMPTS`, `NOTIFICATION_RETRY_DELAY_MS` | 총 제공자 호출 상한 1–10회와 초기 지연 1–900,000ms. 기본 8회와 30초 |
 | `NOTIFICATION_OUTBOX_POLL_MS` | Outbox 조회 간격. 기본 500ms |
+| `NOTIFICATION_SSE_MAX_CONNECTIONS` | 인스턴스당 동시 SSE 연결 상한. 양의 정수, 기본 100 |
 | `NOTIFICATION_PROVIDER`, `NOTIFICATION_FROM` | 로컬·CI는 `smtp`, 운영은 `resend`. 발신 주소를 지정 |
 | `SPRING_MAIL_HOST`, `SPRING_MAIL_PORT` | Mailpit SMTP 연결 |
 | `NOTIFICATION_RESEND_ENDPOINT`, `NOTIFICATION_RESEND_API_KEY` | Resend HTTPS URL `https://api.resend.com/emails` 및 발송 권한을 제한한 API 키 |
@@ -49,6 +50,13 @@ Java 25에서 `./gradlew build`를 실행합니다. 테스트에는 Docker가 �
 
 - 챌린지 완료, 배지 지급, 레벨 상승 CloudEvent를 소비합니다. 이벤트 ID에 고유 제약을 적용해 재수신을 처리하고, 표시용 식별자 또는 레벨 값만 저장합니다.
 - 사용자 JWT의 UUID v7 `sub`로 알림을 분리합니다. 목록·미읽음 수·SSE에 `notification:read`, 읽음 처리에 `notification:write`가 필요합니다. PATCH 요청은 `application/merge-patch+json`의 `{"read":true}`를 사용합니다.
-- 목록은 최신순이며 이전 응답의 `nextCursor`를 다음 요청에 전달합니다. SSE는 `Last-Event-ID`에 대응하는 본인 알림 이후의 저장된 알림을 순서대로 전송합니다. 헤더 없이 연결하면 연결 시점 이후에 생성된 알림을 전송합니다.
+- 목록은 최신순이며 이전 응답의 `nextCursor`를 다음 요청에 전달합니다.
 - 웹 소비자 그룹은 기존 그룹 이름에 `.web`을 붙입니다. 제작 서비스의 계약 토픽 세 곳에 대한 읽기 권한이 필요합니다. 소비 실패 처리에는 기존 포인터 기반 DLT를 사용합니다. 신규 그룹에 커밋된 오프셋이 없으면 기존 earliest 정책에 따라 브로커에 남아 있는 이벤트부터 처리합니다.
-- 운영 후속 결정은 SSE 재전송 보관 범위와 만료된 커서의 응답(D-C18), 알림 보존 및 탈퇴 후 처리(D-B13), WEB 전달 성공 이벤트의 발행 시점과 중복 규칙입니다. 현재 형식이 잘못됐거나 본인 알림에서 찾을 수 없는 Last-Event-ID는 동일한 400으로 처리합니다. 이 응답을 OpenAPI에 반영할지는 D-C18과 함께 확정합니다.
+- 운영 후속 결정은 SSE 재전송 보관 범위와 만료된 커서의 응답(D-C18), 알림 보존 및 탈퇴 후 처리(D-B13), WEB 전달 성공 이벤트의 발행 시점과 중복 규칙입니다.
+
+### SSE 연결과 재연결
+
+- 동시 연결 상한에 도달하면 새 스트림 요청에 RFC 9457 오류 `429 SSE_CONNECTION_LIMIT`을 반환합니다. 상한은 애플리케이션 인스턴스마다 적용됩니다.
+- 마지막으로 처리한 이벤트의 ID를 `Last-Event-ID`로 보내면 그 알림 이후 DB에 남아 있는 본인 알림을 스트림 순서대로 재전송합니다. 클라이언트는 재수신에 대비해 `notificationId`로 중복을 제거할 수 있습니다.
+- 헤더 없이 연결하면 서버가 조회한 본인 알림의 최신 위치부터 새 알림을 받습니다. 연결 사이에 놓친 알림은 `GET /api/v1/notifications`를 페이지 순회해 복구합니다. 잘못된 형식, 존재하지 않는 ID, 다른 사용자의 ID에는 동일하게 `400 VALIDATION_FAILED`를 반환합니다. 이 경우 목록에서 복구한 뒤 목록에서 확인한 본인 알림 ID로 재연결할 수 있습니다.
+- 연결은 접속에 사용한 JWT의 `exp`에 종료됩니다. 새 토큰으로 연결할 때 마지막으로 처리한 이벤트 ID를 다시 전달합니다. auth-service 세션 폐기는 즉시 감지할 수 없어 이미 연결된 스트림은 토큰 만료까지 유지될 수 있습니다.
