@@ -50,6 +50,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -238,6 +239,71 @@ class DeliveryIntegrationTest {
                         http.send(request, HttpResponse.BodyHandlers.ofString()).statusCode() == 200
                     }
                 }
+            }
+        }
+
+        @Test
+        @Timeout(45)
+        fun `client disconnect frees exactly one stream slot before the token expires`() {
+            val user = "01a22161-fe80-7000-8000-00000000a833"
+            val other = "01a22161-fe80-7000-8000-00000000a834"
+            val third = "01a22161-fe80-7000-8000-00000000a835"
+            val path = "/api/v1/notification-stream"
+            val token = streamToken(user, 60)
+            val expiresAt =
+                SignedJWT
+                    .parse(token)
+                    .jwtClaimsSet
+                    .expirationTime
+                    .toInstant()
+
+            Socket().use { client ->
+                client.connect(InetSocketAddress("127.0.0.1", port), 5000)
+                client.soTimeout = 5000
+                client.setSoLinger(true, 0) // Reset the TCP connection when the client closes.
+                val request =
+                    "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+                        "Authorization: Bearer $token\r\nAccept: text/event-stream\r\n\r\n"
+                client.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
+                val reader = client.getInputStream().bufferedReader(Charsets.US_ASCII)
+                assertThat(reader.readLine()).startsWith("HTTP/1.1 200 ")
+                assertThat(generateSequence(reader::readLine).any { it == ": ping" }).isTrue()
+                assertStreamLimited(path, token)
+            }
+
+            // The next heartbeat exposes the reset even when the user receives no events.
+            val replacement =
+                checkNotNull(
+                    await().atMost(Duration.ofSeconds(25)).until(
+                        {
+                            val request = streamRequest(path, streamToken(user, 8)).build()
+                            val response = http.send(request, HttpResponse.BodyHandlers.ofLines())
+                            if (response.statusCode() == 200) {
+                                response.body()
+                            } else {
+                                response.body().close()
+                                assertThat(response.statusCode()).isEqualTo(429)
+                                null
+                            }
+                        },
+                        { it != null },
+                    ),
+                )
+            replacement.use { lines ->
+                assertThat(Instant.now()).isBefore(expiresAt)
+                val iterator = lines.iterator()
+                assertThat(iterator.next()).isEqualTo(": ping")
+                assertStreamLimited(path, token)
+                val request = streamRequest(path, streamToken(other, 4)).build()
+                val second = http.send(request, HttpResponse.BodyHandlers.ofLines())
+                second.body().use { otherLines ->
+                    assertThat(second.statusCode()).isEqualTo(200)
+                    val otherIterator = otherLines.iterator()
+                    assertThat(otherIterator.next()).isEqualTo(": ping")
+                    assertStreamLimited(path, streamToken(third, 4))
+                    otherIterator.forEachRemaining { }
+                }
+                iterator.forEachRemaining { }
             }
         }
 
