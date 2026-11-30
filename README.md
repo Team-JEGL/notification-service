@@ -24,6 +24,8 @@ Java 25에서 `./gradlew build`를 실행합니다. 테스트에는 Docker가 �
 | `NOTIFICATION_PAYLOAD_KEY` | 32바이트 AES 키의 표준 Base64. 애플리케이션 인스턴스 전체에 같은 Secret을 주입 |
 | `NOTIFICATION_MAX_ATTEMPTS`, `NOTIFICATION_RETRY_DELAY_MS` | 총 제공자 호출 상한 1–10회와 초기 지연 1–900,000ms. 기본 8회와 30초 |
 | `NOTIFICATION_OUTBOX_POLL_MS` | Outbox 조회 간격. 기본 500ms |
+| `NOTIFICATION_SSE_MAXPERUSER` | 인스턴스 내 사용자별 동시 SSE 연결 한도 (`notification.sse.max-per-user`). 양의 정수, 기본 2 |
+| `NOTIFICATION_SSE_MAXPERINSTANCE` | 인스턴스 전체 동시 SSE 연결 한도 (`notification.sse.max-per-instance`). 양의 정수, 기본 32 |
 | `NOTIFICATION_PROVIDER`, `NOTIFICATION_FROM` | 로컬·CI는 `smtp`, 운영은 `resend`. 발신 주소를 지정 |
 | `SPRING_MAIL_HOST`, `SPRING_MAIL_PORT` | Mailpit SMTP 연결 |
 | `NOTIFICATION_RESEND_ENDPOINT`, `NOTIFICATION_RESEND_API_KEY` | Resend HTTPS URL `https://api.resend.com/emails` 및 발송 권한을 제한한 API 키 |
@@ -51,7 +53,9 @@ Java 25에서 `./gradlew build`를 실행합니다. 테스트에는 Docker가 �
 - 사용자 JWT의 UUID v7 `sub`로 알림을 분리합니다. 목록·미읽음 수·SSE에 `notification:read`, 읽음 처리에 `notification:write`가 필요합니다. PATCH 요청은 `application/merge-patch+json`의 `{"read":true}`를 사용합니다.
 - 목록은 최신순이며 이전 응답의 `nextCursor`를 다음 요청에 전달합니다. SSE는 `Last-Event-ID`에 대응하는 본인 알림 이후의 저장된 알림을 순서대로 전송합니다. 헤더 없이 연결하면 연결 시점 이후에 생성된 알림을 전송합니다.
 - SSE에 재연결할 때마다 클라이언트는 `GET /api/v1/notifications`와 `GET /api/v1/notifications/unread-count`를 다시 조회합니다. `Last-Event-ID` 재전송에는 다른 탭에서 처리한 읽음 상태 변경이 포함되지 않습니다. 목록을 갱신하면서 수신한 `notification.created`는 `notificationId`를 기준으로 중복을 제거합니다.
-- 인스턴스 내 사용자별 SSE 연결 한도는 `notification.sse.max-per-user`(기본 2), 인스턴스 전체 한도는 `notification.sse.max-per-instance`(기본 32)입니다. 한도를 초과하면 `429 application/problem+json`과 `NOTIFICATION_STREAM_LIMIT_EXCEEDED` 코드가 반환됩니다. SSE는 한 번에 JDBC 연결 하나만 사용하며 공유 Hikari 풀은 최소 두 연결이 필요합니다.
+- 스트림은 접속에 사용한 JWT의 `exp` 시각에 종료됩니다. 새 JWT로 연결할 때 마지막으로 처리한 이벤트 ID를 `Last-Event-ID`로 다시 보냅니다. auth-service에서 세션을 폐기해도 이미 열린 스트림은 토큰 만료까지 유지될 수 있습니다.
+- 사용자별 또는 인스턴스 전체의 연결 한도를 초과하면 `429 application/problem+json`과 `NOTIFICATION_STREAM_LIMIT_EXCEEDED` 코드가 반환됩니다. SSE는 한 번에 JDBC 연결 하나만 사용하며 공유 Hikari 풀은 최소 두 연결이 필요합니다.
 - SSE 쿼리의 JDBC 실행 제한 시간은 2초입니다. 신규 연결이 1초 안에 SSE 쿼리 슬롯을 얻지 못하면 `503 application/problem+json`과 `DEPENDENCY_UNAVAILABLE` 코드가 반환됩니다.
 - 웹 소비자 그룹은 기존 그룹 이름에 `.web`을 붙입니다. 제작 서비스의 계약 토픽 세 곳에 대한 읽기 권한이 필요합니다. 소비 실패 처리에는 기존 포인터 기반 DLT를 사용합니다. 신규 그룹에 커밋된 오프셋이 없으면 기존 earliest 정책에 따라 브로커에 남아 있는 이벤트부터 처리합니다.
-- 운영 후속 결정은 SSE 재전송 보관 범위와 만료된 커서의 응답(D-C18), 알림 보존 및 탈퇴 후 처리(D-B13), WEB 전달 성공 이벤트의 발행 시점과 중복 규칙입니다. 현재 형식이 잘못됐거나 본인 알림에서 찾을 수 없는 Last-Event-ID는 동일한 400으로 처리합니다. 이 응답을 OpenAPI에 반영할지는 D-C18과 함께 확정합니다.
+- 형식이 잘못되었거나 본인 알림에서 찾을 수 없는 `Last-Event-ID`에는 `400 application/problem+json`과 `VALIDATION_FAILED` 코드가 반환됩니다. 기존 ID를 버리고 `GET /api/v1/notifications`를 페이지 순회해 누락된 알림을 복구합니다. 목록에서 복구한 최신 알림의 `notificationId`를 새 `Last-Event-ID`로 보내 다시 연결합니다. 목록이 비어 있으면 헤더 없이 연결한 뒤 목록을 다시 조회합니다.
+- 운영 후속 결정은 SSE 재전송 보관 범위와 만료된 커서의 응답(D-C18), 알림 보존 및 탈퇴 후 처리(D-B13), WEB 전달 성공 이벤트의 발행 시점과 중복 규칙입니다. SSE 커서 오류 응답을 OpenAPI에 반영할지는 D-C18과 함께 확정합니다.
