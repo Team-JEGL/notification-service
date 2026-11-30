@@ -50,5 +50,7 @@ Java 25에서 `./gradlew build`를 실행합니다. 테스트에는 Docker가 �
 - 챌린지 완료, 배지 지급, 레벨 상승 CloudEvent를 소비합니다. 이벤트 ID에 고유 제약을 적용해 재수신을 처리하고, 표시용 식별자 또는 레벨 값만 저장합니다.
 - 사용자 JWT의 UUID v7 `sub`로 알림을 분리합니다. 목록·미읽음 수·SSE에 `notification:read`, 읽음 처리에 `notification:write`가 필요합니다. PATCH 요청은 `application/merge-patch+json`의 `{"read":true}`를 사용합니다.
 - 목록은 최신순이며 이전 응답의 `nextCursor`를 다음 요청에 전달합니다. SSE는 `Last-Event-ID`에 대응하는 본인 알림 이후의 저장된 알림을 순서대로 전송합니다. 헤더 없이 연결하면 연결 시점 이후에 생성된 알림을 전송합니다.
+- SSE에 재연결할 때마다 클라이언트는 `GET /api/v1/notifications`와 `GET /api/v1/notifications/unread-count`를 다시 조회합니다. `Last-Event-ID` 재전송에는 다른 탭에서 처리한 읽음 상태 변경이 포함되지 않습니다. 목록을 갱신하면서 수신한 `notification.created`는 `notificationId`를 기준으로 중복을 제거합니다.
+- 인스턴스 내 사용자별 SSE 연결 한도는 `notification.sse.max-per-user`(기본 2), 인스턴스 전체 한도는 `notification.sse.max-per-instance`(기본 32)입니다. 한도를 초과하면 `429 application/problem+json`과 `NOTIFICATION_STREAM_LIMIT_EXCEEDED` 코드가 반환됩니다. SSE는 한 번에 JDBC 연결 하나만 사용하며 공유 Hikari 풀은 최소 두 연결이 필요합니다.
 - 웹 소비자 그룹은 기존 그룹 이름에 `.web`을 붙입니다. 제작 서비스의 계약 토픽 세 곳에 대한 읽기 권한이 필요합니다. 소비 실패 처리에는 기존 포인터 기반 DLT를 사용합니다. 신규 그룹에 커밋된 오프셋이 없으면 기존 earliest 정책에 따라 브로커에 남아 있는 이벤트부터 처리합니다.
 - 운영 후속 결정은 SSE 재전송 보관 범위와 만료된 커서의 응답(D-C18), 알림 보존 및 탈퇴 후 처리(D-B13), WEB 전달 성공 이벤트의 발행 시점과 중복 규칙입니다. 현재 형식이 잘못됐거나 본인 알림에서 찾을 수 없는 Last-Event-ID는 동일한 400으로 처리합니다. 이 응답을 OpenAPI에 반영할지는 D-C18과 함께 확정합니다.

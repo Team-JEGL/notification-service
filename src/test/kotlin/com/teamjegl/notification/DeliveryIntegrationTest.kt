@@ -220,6 +220,58 @@ class DeliveryIntegrationTest {
         }
 
         @Test
+        @Timeout(35)
+        fun `stream limits return a problem and expired streams free capacity`() {
+            val first = streamToken("01a22161-fe80-7000-8000-00000000a830", 8)
+            val second = streamToken("01a22161-fe80-7000-8000-00000000a831", 8)
+            val third = streamToken("01a22161-fe80-7000-8000-00000000a832", 30)
+            val path = "/api/v1/notification-stream"
+            val missing = streamRequest(path, first).header("Last-Event-ID", "01a22161-fe80-7000-8000-00000000a839")
+            val invalid = http.send(missing.build(), HttpResponse.BodyHandlers.ofString())
+            assertProblem(invalid, 400, "VALIDATION_FAILED")
+            withStream(path, first) {
+                assertStreamLimited(path, first)
+                withStream(path, second) {
+                    assertStreamLimited(path, third)
+                }
+            }
+            await().atMost(Duration.ofSeconds(12)).until {
+                val response = http.send(streamRequest(path, third).build(), HttpResponse.BodyHandlers.ofLines())
+                response.body().use { response.statusCode() == 200 }
+            }
+        }
+
+        private fun streamToken(
+            user: String,
+            expiresInSeconds: Long,
+        ) = token(scope = "notification:read", client = "web-bff", subject = user, expiresInSeconds = expiresInSeconds)
+
+        private fun streamRequest(
+            path: String,
+            token: String,
+        ) = webBuilder(path, token).header("Accept", "text/event-stream")
+
+        private fun withStream(
+            path: String,
+            token: String,
+            check: () -> Unit,
+        ) {
+            val response = http.send(streamRequest(path, token).build(), HttpResponse.BodyHandlers.ofLines())
+            response.body().use {
+                assertThat(response.statusCode()).isEqualTo(200)
+                check()
+            }
+        }
+
+        private fun assertStreamLimited(
+            path: String,
+            token: String,
+        ) {
+            val response = http.send(streamRequest(path, token).build(), HttpResponse.BodyHandlers.ofString())
+            assertProblem(response, 429, "NOTIFICATION_STREAM_LIMIT_EXCEEDED")
+        }
+
+        @Test
         fun `invalid domain envelope is reported with the event ID instead of the aggregate ID`() {
             val eventId = "01a22161-fe80-7000-8000-00000000a816"
             val user = "01a22161-fe80-7000-8000-00000000a806"
@@ -774,6 +826,8 @@ class DeliveryIntegrationTest {
             registry.add("notification.delivery-topic") { TOPIC }
             registry.add("notification.dlt-topic") { DLT }
             registry.add("notification.consumer-group") { "test-notification" }
+            registry.add("notification.sse.max-per-user") { 1 }
+            registry.add("notification.sse.max-per-instance") { 2 }
             registry.add("notification.payload-key") { Base64.getEncoder().encodeToString(payloadKey) }
             registry.add("notification.jwt.issuer", ::issuerUrl)
             registry.add("notification.jwt.jwks") { "${issuerUrl()}/jwks" }
