@@ -2,6 +2,7 @@ package com.teamjegl.notification.adapter
 
 import jakarta.servlet.http.HttpServletRequest
 import org.springframework.dao.DataAccessException
+import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
 import org.springframework.http.converter.HttpMessageNotReadableException
@@ -40,6 +41,7 @@ enum class ApiProblem(
     val status: Int,
     val code: String,
     val title: String,
+    val retryAfterSeconds: Int? = null,
 ) {
     INVALID(400, "VALIDATION_FAILED", "Validation failed"),
     UNAUTHENTICATED(401, "AUTH_UNAUTHENTICATED", "Unauthenticated"),
@@ -49,8 +51,8 @@ enum class ApiProblem(
     NOTIFICATION_NOT_FOUND(404, "NOTIFICATION_NOT_FOUND", "Notification not found"),
     KEY_BUSY(409, "IDEMPOTENCY_REQUEST_IN_PROGRESS", "Idempotency request in progress"),
     KEY_MISMATCH(422, "IDEMPOTENCY_KEY_MISMATCH", "Idempotency key mismatch"),
-    STREAM_CAPACITY(429, "NOTIFICATION_STREAM_LIMIT_EXCEEDED", "Notification stream connection limit exceeded"),
-    UNAVAILABLE(503, "DEPENDENCY_UNAVAILABLE", "Dependency unavailable"),
+    STREAM_CAPACITY(429, "NOTIFICATION_STREAM_LIMIT_EXCEEDED", "Notification stream connection limit exceeded", 15),
+    UNAVAILABLE(503, "DEPENDENCY_UNAVAILABLE", "Dependency unavailable", 1),
     MEDIA_TYPE(415, "UNSUPPORTED_MEDIA_TYPE", "Unsupported media type"),
     ;
 
@@ -106,5 +108,8 @@ class EmailApiErrors {
         ResponseEntity
             .status(problem.status)
             .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+            .headers { headers ->
+                problem.retryAfterSeconds?.let { headers.set(HttpHeaders.RETRY_AFTER, it.toString()) }
+            }
             .body(problem.body(request))
 }
