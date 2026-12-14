@@ -87,7 +87,13 @@ class WebNotificationEvents(
     }
 
     private fun level(data: JsonNode): Int {
-        val value = data.path("newLevel")
+        val previous = positiveInt(data.path("previousLevel"))
+        val current = positiveInt(data.path("newLevel"))
+        if (current <= previous) invalid()
+        return current
+    }
+
+    private fun positiveInt(value: JsonNode): Int {
         if (!value.isIntegralNumber || !value.canConvertToInt() || value.asInt() < 1) invalid()
         return value.asInt()
     }
