@@ -381,6 +381,50 @@ class DeliveryIntegrationTest {
         }
 
         @Test
+        fun `level events with reversed or equal levels go to the DLT and create no notification`() {
+            val user = "01a22161-fe80-7000-8000-00000000a807"
+            val cases = listOf("a817" to (3 to 2), "a818" to (2 to 2), "a819" to (1 to 2))
+            val sent =
+                cases.map { (suffix, levels) ->
+                    levelRecord(user, "01a22161-fe80-7000-8000-00000000$suffix", levels.first, levels.second)
+                }
+            sent.take(2).forEach { record ->
+                readRecord(DLT) {
+                    pointsTo(it, record.partition(), record.offset()) &&
+                        mapper.readTree(it.value()).path("topic").asString() == record.topic()
+                }
+            }
+            val read = token(scope = "notification:read", client = "web-bff", subject = user)
+            await().atMost(Duration.ofSeconds(30)).untilAsserted {
+                val items = mapper.readTree(webRequest("/api/v1/notifications", read).body()).path("items")
+                assertThat(items).hasSize(1)
+                assertThat(items[0].path("params").path("newLevel").asInt()).isEqualTo(2)
+            }
+        }
+
+        private fun levelRecord(
+            user: String,
+            eventId: String,
+            previous: Int,
+            new: Int,
+        ): org.apache.kafka.clients.producer.RecordMetadata {
+            val fixture = checkNotNull(javaClass.getResource("/web-notification/level-increased.json")).readText()
+            val event = mapper.readTree(fixture) as tools.jackson.databind.node.ObjectNode
+            event.put("id", eventId)
+            event.put("subject", "user-level/$user")
+            event.put("partitionkey", user)
+            val data = event.path("data") as tools.jackson.databind.node.ObjectNode
+            data.put("userId", user)
+            data.put("previousLevel", previous)
+            data.put("newLevel", new)
+            val record =
+                org.apache.kafka.clients.producer
+                    .ProducerRecord("reward.level.events", user, mapper.writeValueAsString(event))
+            record.headers().add("content-type", "application/cloudevents+json; charset=UTF-8".toByteArray())
+            return producer.send(record).get(10, TimeUnit.SECONDS).recordMetadata
+        }
+
+        @Test
         fun `read patch rejects an uppercase ID and an unsupported content type`() {
             val user = "01a22161-fe80-7000-8000-00000000a805"
             val write = token(scope = "notification:write", client = "web-bff", subject = user)
