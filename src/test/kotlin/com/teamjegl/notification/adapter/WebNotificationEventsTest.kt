@@ -29,7 +29,7 @@ class WebNotificationEventsTest {
 
     @Test
     fun `reversed equal and non positive levels are terminal and create nothing`() {
-        listOf("3" to "2", "2" to "2", "0" to "0", "1" to "0", "-1" to "-2", "1" to "2.5", "\"1\"" to "2")
+        listOf("3" to "2", "2" to "2", "0" to "0", "1" to "0", "-1" to "1", "-1" to "-2", "1" to "2.5", "\"1\"" to "2")
             .forEach { (previous, new) ->
                 assertThatThrownBy { events.consume(record(previous, new)) }.isInstanceOf(TerminalDelivery::class.java)
             }
@@ -44,6 +44,17 @@ class WebNotificationEventsTest {
             UUID.fromString("01a22161-fe80-7000-8000-0000000ee008"),
             "LEVEL_INCREASED",
             mapOf("newLevel" to 2),
+        )
+    }
+
+    @Test
+    fun `first level from zero is accepted`() {
+        events.consume(record("0", "1"))
+        verify(store).create(
+            UUID.fromString("01a22161-fe80-7000-8000-00000000a001"),
+            UUID.fromString("01a22161-fe80-7000-8000-0000000ee008"),
+            "LEVEL_INCREASED",
+            mapOf("newLevel" to 1),
         )
     }
 }
