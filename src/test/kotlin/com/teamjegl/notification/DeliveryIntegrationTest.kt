@@ -48,6 +48,7 @@ import org.testcontainers.kafka.KafkaContainer
 import org.testcontainers.lifecycle.Startables
 import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
+import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -342,14 +343,34 @@ class DeliveryIntegrationTest {
             val eventId = "01a22161-fe80-7000-8000-00000000a816"
             val user = "01a22161-fe80-7000-8000-00000000a806"
             val sent = sendBadge(user, eventId, specVersion = "0.3")
+            val failure = badgeFailure(sent)
+            assertThat(failure.path("eventId").asString()).isEqualTo(eventId)
+            assertThat(failure.path("topic").asString()).isEqualTo("badge.award.events")
+        }
+
+        @Test
+        fun `badge event from reward service is rejected as invalid and creates no notification`() {
+            val user = "01a22161-fe80-7000-8000-00000000a808"
+            val eventId = "01a22161-fe80-7000-8000-00000000a822"
+            val sent = sendBadge(user, eventId, source = "/reward-service")
+            val failure = badgeFailure(sent)
+            assertThat(failure.path("eventId").asString()).isEqualTo(eventId)
+            assertThat(failure.path("reason").asString()).isEqualTo("INVALID_EVENT")
+            val read = token(scope = "notification:read", client = "web-bff", subject = user)
+            val response = webRequest("/api/v1/notifications", read)
+            assertThat(response.statusCode()).isEqualTo(200)
+            val items = mapper.readTree(response.body()).path("items")
+            assertThat(items.isArray).isTrue()
+            assertThat(items).isEmpty()
+        }
+
+        private fun badgeFailure(sent: org.apache.kafka.clients.producer.RecordMetadata): JsonNode {
             val deadLetter =
                 readRecord(DLT) {
                     pointsTo(it, sent.partition(), sent.offset()) &&
                         mapper.readTree(it.value()).path("topic").asString() == sent.topic()
                 }
-            val failure = mapper.readTree(deadLetter.value())
-            assertThat(failure.path("eventId").asString()).isEqualTo(eventId)
-            assertThat(failure.path("topic").asString()).isEqualTo("badge.award.events")
+            return mapper.readTree(deadLetter.value())
         }
 
         @Test
@@ -479,6 +500,7 @@ class DeliveryIntegrationTest {
             user: String,
             id: String,
             specVersion: String = "1.0",
+            source: String = "/badge-service",
         ): org.apache.kafka.clients.producer.RecordMetadata {
             val award = "01a22161-fe80-7000-8000-00000000a820"
             val event =
@@ -486,7 +508,7 @@ class DeliveryIntegrationTest {
                 {
                   "specversion": "$specVersion",
                   "id": "$id",
-                  "source": "/badge-service",
+                  "source": "$source",
                   "type": "badge.award.granted.v1",
                   "subject": "award/$award",
                   "time": "2026-11-28T10:00:03Z",
